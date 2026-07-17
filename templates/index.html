@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Quản lý Bot Giao Dịch</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 40px; background: #f9f9f9; color: #333; }
+        .container { max-width: 800px; margin: auto; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 0 10px rgba(0,0,0,0.1); }
+        h1 { border-bottom: 2px solid #eee; padding-bottom: 10px; }
+        .status { font-size: 20px; font-weight: bold; margin-bottom: 20px; }
+        .status span { color: red; }
+        .status span.online { color: green; }
+        
+        button { font-size: 18px; padding: 15px 30px; cursor: pointer; border: none; border-radius: 5px; color: white; font-weight: bold; }
+        .btn-start { background-color: #28a745; }
+        .btn-stop { background-color: #dc3545; }
+        .btn-start:hover { background-color: #218838; }
+        .btn-stop:hover { background-color: #c82333; }
+        .btn-toggle-fixed { width: 220px; text-align: center; }
+        
+        
+        .box { border: 1px solid #ddd; padding: 15px; margin-top: 20px; border-radius: 5px; background: #fdfdfd; }
+        table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+        th, td { border: 1px solid #ccc; padding: 10px; text-align: left; }
+        th { background: #f1f1f1; }
+        .profit { color: green; font-weight: bold; }
+        .loss { color: red; font-weight: bold; }
+
+        /* Cài đặt */
+        .settings-group { margin-bottom: 15px; font-size: 16px; }
+        .settings-group label { margin-right: 20px; cursor: pointer; font-weight: bold; }
+        .btn-save { background-color: #007bff; font-size: 14px; padding: 10px 20px; margin-top: 10px; }
+        .btn-save:hover { background-color: #0056b3; }
+        input[type="range"] { width: 100%; max-width: 300px; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>Hệ Thống Bot Giao Dịch Trí Tuệ Nhân Tạo</h1>
+    
+    <!-- KHU VỰC ĐIỀU KHIỂN -->
+    <div class="status">
+        Trạng thái Bot: <span id="status-text">ĐANG TẮT</span>
+    </div>
+    
+    <div>
+        <button id="btn-toggle" class="btn-start btn-toggle-fixed" onclick="toggleBot()">BẬT BOT NGAY</button>
+        <button id="btn-skynet" style="background-color: #8a2be2; margin-left: 10px;" onclick="triggerSkynet()">🧬 ÉP TIẾN HÓA NGAY (THỦ CÔNG)</button>
+        <button id="btn-skynet-approve" style="background-color: #ff8c00; margin-left: 10px;" onclick="approveSkynet()">✅ DUYỆT CODE MỚI</button>
+    </div>
+
+    <!-- KHU VỰC CÀI ĐẶT -->
+    <div class="box">
+        <h3 style="margin-top: 0;">⚙️ Cài đặt chiến thuật</h3>
+        <div class="settings-group">
+            <span>Chọn nơi đánh: </span>
+            <label><input type="checkbox" id="chk-spot"> Chơi SPOT (An toàn)</label>
+            <label><input type="checkbox" id="chk-futures"> Chơi FUTURES (Đòn bẩy)</label>
+        </div>
+        <div class="settings-group">
+            <label>Kéo đòn bẩy Futures: <span id="lev-val" style="color: #007bff; font-size: 18px;">10x</span></label>
+            <br>
+            <input type="range" id="slider-leverage" min="1" max="100" value="10" oninput="document.getElementById('lev-val').innerText = this.value + 'x'">
+        </div>
+        <button class="btn-save" onclick="saveSettings()">LƯU CÀI ĐẶT MỚI NHẤT</button>
+    </div>
+
+    <!-- KHU VỰC BÁO CÁO LỢI NHUẬN -->
+    <div class="box">
+        <h3>💰 Lợi nhuận ngày hôm nay (PnL)</h3>
+        <p style="font-size: 24px; font-weight: bold; margin: 0;" id="today-pnl">0.00 $</p>
+    </div>
+    
+    <!-- KHU VỰC PERFORMANCE METRICS -->
+    <div class="box">
+        <h3>📊 Hiệu Suất Giao Dịch (Rolling 50 lệnh)</h3>
+        <div style="display:flex; gap:30px; flex-wrap:wrap;">
+            <div><span style="color:#888;font-size:13px;">Win Rate</span><br><strong id="win-rate" style="font-size:22px;color:#28a745;">N/A</strong></div>
+            <div><span style="color:#888;font-size:13px;">Tổng Lệnh</span><br><strong id="total-trades" style="font-size:22px;">0 lệnh</strong></div>
+        </div>
+    </div>
+
+    <!-- KHU VỰC LỆNH ĐANG CHẠY -->
+    <div class="box">
+        <h3>💼 Các lệnh đang chạy</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>Đồng Coin</th>
+                    <th>Nơi Đánh</th>
+                    <th>Loại Lệnh</th>
+                    <th>Vốn đang vào</th>
+                    <th>Giá Mua/Bán</th>
+                </tr>
+            </thead>
+            <tbody id="positions-body">
+                <tr><td colspan="5" style="text-align: center;">Chưa có lệnh nào</td></tr>
+            </tbody>
+        </table>
+    </div>
+    
+    <!-- KHU VỰC NHẬT KÝ NGẮN -->
+    <div class="box">
+        <h3>🧠 Hoạt động gần nhất của AI</h3>
+        <ul id="log-list" style="color: #666; font-size: 14px; max-height: 600px; overflow-y: auto; line-height: 1.5;">
+            <li>Đang tải...</li>
+        </ul>
+    </div>
+</div>
+
+<script>
+    let isRunning = false;
+
+    // Escape HTML to prevent XSS when injecting server data into innerHTML
+    function escapeHtml(str) {
+        return String(str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#039;');
+    }
+
+    // Load cài đặt từ Server khi mở trang
+    async function loadSettings() {
+        try {
+            const res = await fetch('/api/settings');
+            const settings = await res.json();
+            document.getElementById('chk-spot').checked = settings.trade_spot;
+            document.getElementById('chk-futures').checked = settings.trade_futures;
+            document.getElementById('slider-leverage').value = settings.leverage;
+            document.getElementById('lev-val').innerText = settings.leverage + 'x';
+        } catch (e) {
+            console.error(e);
+        }
+    }
+
+    // Gửi cài đặt mới lên Server
+    async function saveSettings() {
+        const payload = {
+            trade_spot: document.getElementById('chk-spot').checked,
+            trade_futures: document.getElementById('chk-futures').checked,
+            leverage: parseInt(document.getElementById('slider-leverage').value)
+        };
+        try {
+            await fetch('/api/settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            alert('Đã lưu thành công! Bot sẽ tự động cập nhật ngay lập tức.');
+        } catch(e) {
+            alert('Lỗi lưu cài đặt');
+        }
+    }
+
+    function updateUI(running) {
+        isRunning = running;
+        const statusText = document.getElementById('status-text');
+        const btn = document.getElementById('btn-toggle');
+        
+        if(running) {
+            statusText.innerText = "ĐANG CHẠY MƯỢT MÀ";
+            statusText.className = "online";
+            btn.innerText = "TẮT BOT";
+            btn.className = "btn-stop btn-toggle-fixed";
+        } else {
+            statusText.innerText = "ĐANG TẮT";
+            statusText.className = "";
+            btn.innerText = "BẬT BOT NGAY";
+            btn.className = "btn-start btn-toggle-fixed";
+        }
+    }
+
+    async function toggleBot() {
+        const endpoint = isRunning ? '/api/stop' : '/api/start';
+        try {
+            const res = await fetch(endpoint, { method: 'POST' });
+            const data = await res.json();
+            if(data.status === 'success') {
+                updateUI(!isRunning);
+            }
+        } catch(e) {
+            alert("Lỗi kết nối Server!");
+        }
+    }
+
+    async function triggerSkynet() {
+        const btn = document.getElementById('btn-skynet');
+        btn.innerText = "⏳ ĐANG TIẾN HÓA (CHỜ 1 PHÚT)...";
+        btn.disabled = true;
+        btn.style.opacity = "0.5";
+        try {
+            const res = await fetch('/api/skynet/evolve', { method: 'POST' });
+            const data = await res.json();
+            alert(data.message);
+        } catch(e) {
+            alert("Lỗi kết nối Skynet!");
+        } finally {
+            btn.innerText = "🧬 ÉP TIẾN HÓA NGAY (THỦ CÔNG)";
+            btn.disabled = false;
+            btn.style.opacity = "1";
+        }
+    }
+
+    async function approveSkynet() {
+        try {
+            const res = await fetch('/api/skynet/approve', { method: 'POST' });
+            const data = await res.json();
+            alert(data.message);
+        } catch(e) {
+            alert("Lỗi khi duyệt code Skynet!");
+        }
+    }
+
+    async function fetchData() {
+        try {
+            // Cập nhật trạng thái nút
+            const statRes = await fetch('/api/status');
+            const statData = await statRes.json();
+            updateUI(statData.running);
+
+            // Cập nhật dữ liệu
+            const dataRes = await fetch('/api/data');
+            const data = await dataRes.json();
+
+            // 1. Cập nhật Lợi nhuận hôm nay (sử dụng Local Time để khớp với Python)
+            const d = new Date();
+            const today = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+            const pnl = data.pnl[today] || 0.0;
+            const pnlElement = document.getElementById('today-pnl');
+            pnlElement.innerText = pnl.toFixed(2) + " $";
+            pnlElement.className = pnl >= 0 ? 'profit' : 'loss';
+
+            // 2. Cập nhật Bảng lệnh
+            const tbody = document.getElementById('positions-body');
+            if(Object.keys(data.positions).length === 0) {
+                tbody.innerHTML = '<tr><td colspan="5" style="text-align: center;">Chưa có lệnh nào</td></tr>';
+            } else {
+                tbody.innerHTML = '';
+                for(const [key, pos] of Object.entries(data.positions)) {
+                    // FIX BUG-09: dùng rsplit từ phải để tránh split sai nếu symbol có ký tự '_'
+                    const lastUnderscore = key.lastIndexOf('_');
+                    const symbol = escapeHtml(lastUnderscore >= 0 ? key.substring(0, lastUnderscore) : key);
+                    const market = escapeHtml(lastUnderscore >= 0 ? key.substring(lastUnderscore + 1) : 'UNKNOWN');
+                    const posType = escapeHtml(pos.type || 'LONG');
+
+                    tbody.innerHTML += `
+                        <tr>
+                            <td><strong>${symbol}</strong></td>
+                            <td><span style="background:#eee; padding:3px 6px; border-radius:4px; font-size:12px;">${market}</span></td>
+                            <td class="${pos.type === 'LONG' ? 'profit' : 'loss'}">${posType}</td>
+                            <td>${pos.total_amount_usdt.toFixed(2)} $</td>
+                            <td>${pos.average_price < 0.01 ? pos.average_price.toFixed(8) : pos.average_price.toFixed(4)} $</td>
+                        </tr>
+                    `;
+                }
+            }
+            
+            // 3. Cập nhật Log (tất cả dòng lấy được từ API)
+            const logList = document.getElementById('log-list');
+            const recentLogs = data.logs.reverse();
+            if (recentLogs.length > 0) {
+                logList.innerHTML = recentLogs.map(log => `<li>${escapeHtml(log)}</li>`).join('');
+            }
+            
+            // 4. Cập nhật Performance Metrics
+            if (data.performance) {
+                const winRateEl = document.getElementById('win-rate');
+                const totalTradesEl = document.getElementById('total-trades');
+                if (winRateEl) winRateEl.innerText = (data.performance.win_rate * 100).toFixed(1) + '%';
+                if (totalTradesEl) totalTradesEl.innerText = data.performance.total_trades + ' lệnh';
+            }
+
+        } catch(e) {
+            console.error("Lỗi:", e);
+        }
+    }
+
+    // Khởi tạo
+    loadSettings();
+    setInterval(fetchData, 3000);
+    fetchData();
+</script>
+
+</body>
+</html>

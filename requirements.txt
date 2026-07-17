@@ -1,0 +1,12 @@
+ccxt==4.2.14
+pandas==2.2.0
+python-dotenv==1.0.1
+ta
+requests
+scikit-learn
+groq
+
+flask
+flask-cors
+numpy
+torch

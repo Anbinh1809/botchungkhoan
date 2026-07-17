@@ -1,0 +1,13 @@
+.env
+.venv_temp/
+__pycache__/
+*.log
+*.pkl
+.vscode/
+.codegraph/
+memory.json
+positions.json
+pnl.json
+trade_history.json
+performance_history.json
+strategy_backups/

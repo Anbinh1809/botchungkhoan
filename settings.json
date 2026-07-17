@@ -1,0 +1,5 @@
+{
+    "trade_spot": true,
+    "trade_futures": true,
+    "leverage": 100
+}
