@@ -1,14 +1,40 @@
-import os
-import threading
 import hashlib
+import json
+import logging
+import math
+import os
+import tempfile
+import threading
+import time
 from dotenv import load_dotenv
 from groq import Groq
 from openai import OpenAI
 
-load_dotenv()
+# The project-specific .env must win over an empty/stale user environment
+# variable when the dashboard starts a child bot process.
+load_dotenv(override=True)
 
 API_KEY = os.getenv('BINANCE_API_KEY')
 SECRET_KEY = os.getenv('BINANCE_SECRET_KEY')
+PAPER_TRADING = os.getenv('PAPER_TRADING', 'true').strip().lower() in {'1', 'true', 'yes', 'on'}
+LIVE_TRADING_ACKNOWLEDGED = (
+    os.getenv('LIVE_TRADING_ACK', '').strip() == 'I_ACCEPT_LIVE_TRADING_RISK'
+)
+
+
+def _env_flag(name, default=False):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+# External LLM providers must never be on the critical trading path.  The bot
+# can still learn locally through its ML and DQN components while this remains
+# disabled.
+EXTERNAL_AI_ENABLED = _env_flag('EXTERNAL_AI_ENABLED', False)
+DQN_DECISION_MODE = 'advisory'
+SKYNET_EVOLUTION_ENABLED = _env_flag('SKYNET_EVOLUTION_ENABLED', False)
 
 # Trí Tuệ Nhân Tạo Sinh Tạo (Groq Llama 3) - Băng chuyền xoay vòng API Key
 raw_keys = os.getenv('GROQ_API_KEYS', os.getenv('GROQ_API_KEY', ''))
@@ -23,21 +49,262 @@ sambanova_key = os.getenv('SAMBANOVA_API_KEY')
 if sambanova_key:
     GROQ_API_KEYS.append({"type": "sambanova", "key": sambanova_key})
 
-import time
+AI_PROVIDER_STATUS_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "ai_provider_status.json"
+)
+FUTURES_LEVERAGE_STATUS_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "futures_leverage_status.json"
+)
 _current_groq_key_idx = 0
 _groq_lock = threading.Lock()
+_provider_status_lock = threading.Lock()
+_futures_leverage_lock = threading.Lock()
+
+
+def _safe_epoch(value, default=0.0):
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if result >= 0 else default
+
+
+def _provider_id(key_info):
+    key = str(key_info.get("key", ""))
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    return f"{key_info.get('type', 'unknown')}:{digest}"
+
+
+def _provider_name(provider_type):
+    return {
+        "groq": "Groq",
+        "openrouter": "OpenRouter",
+        "sambanova": "SambaNova",
+    }.get(str(provider_type), "AI provider")
+
+
+def _provider_key_hint(key):
+    suffix = str(key)[-4:]
+    return f"***{suffix}" if suffix else "***"
+
+
+def _read_ai_provider_status():
+    try:
+        with open(AI_PROVIDER_STATUS_FILE, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if isinstance(payload, dict) and isinstance(payload.get("providers", {}), dict):
+            return payload
+    except FileNotFoundError:
+        pass
+    except (OSError, json.JSONDecodeError) as exc:
+        logging.warning("Could not read AI provider status: %s", exc)
+    return {"schema_version": 1, "providers": {}}
+
+
+def _write_ai_provider_status(payload):
+    temp_path = None
+    try:
+        directory = os.path.dirname(os.path.abspath(AI_PROVIDER_STATUS_FILE))
+        fd, temp_path = tempfile.mkstemp(
+            dir=directory,
+            prefix=".ai-provider-",
+            suffix=".json.tmp",
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False, allow_nan=False)
+        os.replace(temp_path, AI_PROVIDER_STATUS_FILE)
+    except (OSError, TypeError, ValueError) as exc:
+        logging.warning("Could not persist AI provider status: %s", exc)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def _configured_provider_snapshot():
+    with _groq_lock:
+        return [
+            {
+                "id": _provider_id(key_info),
+                "name": _provider_name(key_info.get("type")),
+                "key_hint": _provider_key_hint(key_info.get("key", "")),
+                "local_cooldown_until": _safe_epoch(key_info.get("cooldown_until")),
+            }
+            for key_info in GROQ_API_KEYS
+        ]
+
+
+def _record_ai_provider_event(client, state, *, cooldown_until=0.0, failure_code=""):
+    api_key = getattr(client, "api_key", None)
+    if not api_key:
+        return
+    with _groq_lock:
+        key_info = next(
+            (item for item in GROQ_API_KEYS if item.get("key") == api_key),
+            None,
+        )
+        if key_info is None:
+            return
+        provider_id = _provider_id(key_info)
+
+    now = time.time()
+    with _provider_status_lock:
+        payload = _read_ai_provider_status()
+        providers = payload.setdefault("providers", {})
+        record = providers.get(provider_id, {})
+        if not isinstance(record, dict):
+            record = {}
+        if state == "ready":
+            record.update(
+                {
+                    "last_success_at": now,
+                    "cooldown_until": 0.0,
+                    "failure_code": "",
+                }
+            )
+        elif state == "cooldown":
+            record.update(
+                {
+                    "last_failure_at": now,
+                    "cooldown_until": max(now, _safe_epoch(cooldown_until)),
+                    "failure_code": "rate_limited",
+                }
+            )
+        else:
+            record.update(
+                {
+                    "last_failure_at": now,
+                    "failure_code": failure_code or "request_failed",
+                }
+            )
+        providers[provider_id] = record
+        payload["schema_version"] = 1
+        payload["updated_at"] = now
+        _write_ai_provider_status(payload)
+
+
+def record_ai_provider_success(client):
+    """Persist only a redacted success marker after a real provider response."""
+    _record_ai_provider_event(client, "ready")
+
+
+def record_ai_provider_failure(client, error):
+    """Persist a safe failure category without leaking provider errors or keys."""
+    text = str(error).lower()
+    if "401" in text or "unauthorized" in text or "invalid api key" in text:
+        failure_code = "unauthorized"
+    elif "403" in text or "forbidden" in text:
+        failure_code = "forbidden"
+    elif "timeout" in text or "timed out" in text:
+        failure_code = "timeout"
+    elif "connection" in text or "network" in text:
+        failure_code = "network"
+    else:
+        failure_code = "request_failed"
+    _record_ai_provider_event(client, "error", failure_code=failure_code)
+
+
+def get_ai_provider_status():
+    """Return redacted per-provider health for the dashboard without testing keys."""
+    configured_providers = _configured_provider_snapshot()
+    if not EXTERNAL_AI_ENABLED:
+        providers = [
+            {
+                **provider,
+                "state": "disabled",
+                "message": "Đã tắt theo chính sách; bot không gọi AI API bên ngoài.",
+                "last_success_at": 0.0,
+                "last_failure_at": 0.0,
+                "cooldown_until": 0.0,
+            }
+            for provider in configured_providers
+        ]
+        return {
+            "external_ai_enabled": False,
+            "configured_count": len(providers),
+            "ready_count": 0,
+            "cooldown_count": 0,
+            "error_count": 0,
+            "unknown_count": 0,
+            "disabled_count": len(providers),
+            "updated_at": 0.0,
+            "providers": providers,
+        }
+
+    now = time.time()
+    stored = _read_ai_provider_status()
+    stored_providers = stored.get("providers", {}) if isinstance(stored, dict) else {}
+    providers = []
+    failure_messages = {
+        "unauthorized": "Key bị nhà cung cấp từ chối.",
+        "forbidden": "Nhà cung cấp không cho phép yêu cầu này.",
+        "timeout": "Lần gọi gần nhất bị quá thời gian chờ.",
+        "network": "Lần gọi gần nhất không kết nối được tới nhà cung cấp.",
+        "request_failed": "Lần gọi gần nhất chưa thành công.",
+    }
+    for provider in configured_providers:
+        record = stored_providers.get(provider["id"], {})
+        record = record if isinstance(record, dict) else {}
+        last_success = _safe_epoch(record.get("last_success_at"))
+        last_failure = _safe_epoch(record.get("last_failure_at"))
+        cooldown_until = max(
+            provider.pop("local_cooldown_until"),
+            _safe_epoch(record.get("cooldown_until")),
+        )
+        if cooldown_until > now:
+            state = "cooldown"
+            message = "Tạm nghỉ do chạm giới hạn yêu cầu."
+        elif last_failure > last_success:
+            state = "error"
+            message = failure_messages.get(record.get("failure_code"), failure_messages["request_failed"])
+        elif last_success:
+            state = "ready"
+            message = "Lần gọi gần nhất thành công."
+        else:
+            state = "unknown"
+            message = "Chưa có lần gọi thật để xác minh."
+        providers.append(
+            {
+                **provider,
+                "state": state,
+                "message": message,
+                "last_success_at": last_success,
+                "last_failure_at": last_failure,
+                "cooldown_until": cooldown_until,
+            }
+        )
+    return {
+        "external_ai_enabled": True,
+        "configured_count": len(providers),
+        "ready_count": sum(item["state"] == "ready" for item in providers),
+        "cooldown_count": sum(item["state"] == "cooldown" for item in providers),
+        "error_count": sum(item["state"] == "error" for item in providers),
+        "unknown_count": sum(item["state"] == "unknown" for item in providers),
+        "disabled_count": 0,
+        "updated_at": _safe_epoch(stored.get("updated_at")) if isinstance(stored, dict) else 0.0,
+        "providers": providers,
+    }
+
 
 def set_groq_client_cooldown(client, seconds=60):
-    if not client: return
+    if not client:
+        return
+    try:
+        cooldown_until = time.time() + max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        cooldown_until = time.time() + 60
+    matched = False
     with _groq_lock:
         for key_info in GROQ_API_KEYS:
-            if key_info["key"] == client.api_key:
-                key_info["cooldown_until"] = time.time() + seconds
+            if key_info["key"] == getattr(client, "api_key", None):
+                key_info["cooldown_until"] = cooldown_until
+                matched = True
                 break
+    if matched:
+        _record_ai_provider_event(client, "cooldown", cooldown_until=cooldown_until)
 
 def get_next_groq_client(symbol=None, attempt=0):
     global _current_groq_key_idx
-    if not GROQ_API_KEYS:
+    if not EXTERNAL_AI_ENABLED or not GROQ_API_KEYS:
         return None, None
         
     num_keys = len(GROQ_API_KEYS)
@@ -88,7 +355,21 @@ def get_next_groq_client(symbol=None, attempt=0):
         ), "llama-3.3-70b-versatile"
 
 def get_groq_keys_count():
-    return len(GROQ_API_KEYS)
+    return len(GROQ_API_KEYS) if EXTERNAL_AI_ENABLED else 0
+
+
+def get_learning_policy_status():
+    """Expose the decision boundary without exposing any secret configuration."""
+    return {
+        "external_ai_enabled": EXTERNAL_AI_ENABLED,
+        "local_ml_enabled": True,
+        "dqn_mode": DQN_DECISION_MODE,
+        "adaptive_learning_enabled": True,
+        "strategy_evolution_mode": (
+            "manual_external_review" if SKYNET_EVOLUTION_ENABLED else "disabled"
+        ),
+        "entry_policy": "local_rules_ml_risk",
+    }
 
 # Cấu hình bot (Đã chuyển sang Futures)
 MARKET_TYPE = 'future'      # 'spot' hoặc 'future'
@@ -98,10 +379,219 @@ MACRO_TIMEFRAME = '1h'
 
 # Quản lý vốn động — HIGH-05 FIX: Giảm risk xuống để tránh over-leverage
 # RISK_PER_TRADE_PCT × leverage = risk thực tế/lệnh
-# VD: 2% × 20x = 40% account exposure/lệnh (mức an toàn cao nhất)
-# Giả sử user đã hiểu rủi ro leverage, đặt ở mức có thể kiểm soát
-RISK_PER_TRADE_PCT = 0.05   # 5% vốn/lệnh
+# VD: 1% × 20x = 20% account exposure/lệnh trước adaptive sizing.
+RISK_PER_TRADE_PCT = 0.01   # 1% margin per trade before adaptive sizing
 MAX_DAILY_LOSS = 50.0   
+BINANCE_FUTURES_MAX_LEVERAGE = 125
+MAX_LEVERAGE = BINANCE_FUTURES_MAX_LEVERAGE
+
+# Binance accepts an initial leverage request from 1x to 125x. The actual cap
+# for a contract comes from the signed leverage-bracket endpoint and can change
+# with the account and position notional. Until that endpoint has been synced,
+# use the documented request range only as a Paper-mode preview, never as proof
+# of an account's contract-specific cap.
+FUTURES_LEVERAGE_CAPS = {symbol: MAX_LEVERAGE for symbol in SYMBOLS}
+
+
+def to_binance_usdm_symbol(symbol):
+    """Return the CCXT symbol form for a Binance USD-M perpetual contract."""
+    normalized = str(symbol or "").strip().upper()
+    if not normalized or ":" in normalized:
+        return normalized
+    base, separator, quote = normalized.partition("/")
+    if not separator or not base or not quote:
+        return normalized
+    return f"{base}/{quote}:{quote}"
+
+
+def _project_symbol(symbol):
+    normalized = str(symbol or "").strip().upper()
+    return normalized.split(":", 1)[0]
+
+
+def _positive_int(value, default=0):
+    try:
+        result = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return result if result > 0 else default
+
+
+def _non_negative_float(value, default=None):
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return result if math.isfinite(result) and result >= 0 else default
+
+
+def _read_futures_leverage_status():
+    try:
+        with open(FUTURES_LEVERAGE_STATUS_FILE, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if isinstance(payload, dict) and isinstance(payload.get("symbols"), dict):
+            return payload
+    except FileNotFoundError:
+        pass
+    except (OSError, json.JSONDecodeError) as exc:
+        logging.warning("Could not read Futures leverage status: %s", exc)
+    return {"schema_version": 1, "symbols": {}}
+
+
+def _write_futures_leverage_status(payload):
+    temp_path = None
+    try:
+        directory = os.path.dirname(os.path.abspath(FUTURES_LEVERAGE_STATUS_FILE))
+        fd, temp_path = tempfile.mkstemp(
+            dir=directory,
+            prefix=".futures-leverage-",
+            suffix=".json.tmp",
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False, allow_nan=False)
+        os.replace(temp_path, FUTURES_LEVERAGE_STATUS_FILE)
+    except (OSError, TypeError, ValueError) as exc:
+        logging.warning("Could not persist Futures leverage status: %s", exc)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def _normalize_leverage_tier(tier):
+    if not isinstance(tier, dict):
+        return None
+    max_leverage = _positive_int(tier.get("maxLeverage", tier.get("initialLeverage")))
+    if not max_leverage:
+        return None
+    min_notional = _non_negative_float(
+        tier.get("minNotional", tier.get("notionalFloor", tier.get("qtyFloor"))),
+        0.0,
+    )
+    max_notional = _non_negative_float(
+        tier.get("maxNotional", tier.get("notionalCap", tier.get("qtyCap"))),
+        None,
+    )
+    if max_notional == 0:
+        max_notional = None
+    return {
+        "max_leverage": min(MAX_LEVERAGE, max_leverage),
+        "min_notional": min_notional,
+        "max_notional": max_notional,
+    }
+
+
+def record_binance_futures_leverage_tiers(tiers_by_symbol):
+    """Persist redacted Binance account leverage brackets returned through CCXT."""
+    if not isinstance(tiers_by_symbol, dict):
+        return 0
+
+    now = time.time()
+    records = {}
+    for raw_symbol, raw_tiers in tiers_by_symbol.items():
+        symbol = _project_symbol(raw_symbol)
+        if symbol not in FUTURES_LEVERAGE_CAPS or not isinstance(raw_tiers, (list, tuple)):
+            continue
+        tiers = [
+            normalized
+            for normalized in (_normalize_leverage_tier(tier) for tier in raw_tiers)
+            if normalized is not None
+        ]
+        if not tiers:
+            continue
+        tiers.sort(key=lambda item: (item["min_notional"], item["max_notional"] is None, item["max_notional"] or 0))
+        records[symbol] = {"verified_at": now, "tiers": tiers}
+
+    if not records:
+        return 0
+
+    with _futures_leverage_lock:
+        payload = _read_futures_leverage_status()
+        payload_symbols = payload.setdefault("symbols", {})
+        payload_symbols.update(records)
+        payload["schema_version"] = 1
+        payload["updated_at"] = now
+        payload["source"] = "binance_account_brackets"
+        _write_futures_leverage_status(payload)
+    return len(records)
+
+
+def _select_leverage_tier(tiers, notional=None):
+    if not tiers:
+        return None
+    requested_notional = _non_negative_float(notional, None)
+    if requested_notional is None or requested_notional <= 0:
+        return tiers[0]
+    for tier in tiers:
+        maximum = tier.get("max_notional")
+        if requested_notional >= tier.get("min_notional", 0) and (
+            maximum is None or requested_notional <= maximum
+        ):
+            return tier
+    return tiers[-1]
+
+
+def _futures_leverage_info(symbol, snapshot, notional=None):
+    project_symbol = _project_symbol(symbol)
+    if project_symbol not in FUTURES_LEVERAGE_CAPS:
+        return {
+            "symbol": project_symbol,
+            "max_leverage": 1,
+            "verified": False,
+            "source": "unsupported_symbol",
+            "verified_at": 0.0,
+            "max_notional": None,
+        }
+
+    record = (snapshot.get("symbols") or {}).get(project_symbol, {})
+    tiers = record.get("tiers") if isinstance(record, dict) else None
+    tier = _select_leverage_tier(tiers, notional) if isinstance(tiers, list) else None
+    if tier:
+        return {
+            "symbol": project_symbol,
+            "max_leverage": _positive_int(tier.get("max_leverage"), 1),
+            "verified": True,
+            "source": "binance_account_brackets",
+            "verified_at": _non_negative_float(record.get("verified_at"), 0.0),
+            "max_notional": tier.get("max_notional"),
+        }
+
+    return {
+        "symbol": project_symbol,
+        "max_leverage": FUTURES_LEVERAGE_CAPS[project_symbol],
+        "verified": False,
+        "source": "binance_api_request_range",
+        "verified_at": 0.0,
+        "max_notional": None,
+    }
+
+
+def get_futures_leverage_info(symbol, notional=None):
+    """Return the account-verified Binance limit when it has been synced."""
+    with _futures_leverage_lock:
+        snapshot = _read_futures_leverage_status()
+    return _futures_leverage_info(symbol, snapshot, notional)
+
+
+def get_futures_leverage_overview(symbols=None):
+    """Return a consistent leverage snapshot for dashboard rendering."""
+    with _futures_leverage_lock:
+        snapshot = _read_futures_leverage_status()
+    symbols = SYMBOLS if symbols is None else symbols
+    return {
+        symbol: _futures_leverage_info(symbol, snapshot)
+        for symbol in symbols
+    }
+
+
+def get_futures_leverage_cap(symbol, notional=None):
+    """Return the appropriate Binance cap, failing closed for unknown contracts."""
+    return get_futures_leverage_info(symbol, notional)["max_leverage"]
+
+
+def get_effective_futures_leverage(symbol, requested_leverage, notional=None):
+    """Use the lower of the requested leverage and Binance's known cap."""
+    requested = _positive_int(requested_leverage, 1)
+    return min(min(MAX_LEVERAGE, requested), get_futures_leverage_cap(symbol, notional))
 
 # Quản lý rủi ro nâng cao (ATR Based)
 ATR_SL_MULTIPLIER = 1.5   

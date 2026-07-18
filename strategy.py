@@ -53,7 +53,12 @@ def detect_volume_spike(df, lookback=20, spike_multiplier=2.0):
 
 
 def compute_indicators(df):
-    if 'RSI' in df.columns:
+    required_columns = {
+        'RSI', 'StochRSI_K', 'StochRSI_D', 'MACD_line', 'MACD_signal',
+        'MACD_hist', 'ADX', 'ATR', 'VWAP', 'BB_upper', 'BB_lower',
+        'BB_middle', 'avg_volume',
+    }
+    if required_columns.issubset(df.columns):
         return df
 
     df['RSI'] = RSIIndicator(close=df['close'], window=14).rsi()

@@ -1,5 +1,5 @@
 import numpy as np
-from sklearn.linear_model import SGDClassifier, PassiveAggressiveClassifier
+from sklearn.linear_model import SGDClassifier
 from sklearn.neural_network import MLPClassifier
 from sklearn.preprocessing import StandardScaler
 import logging
@@ -7,26 +7,37 @@ import ta
 import pickle
 import os
 import threading
+import warnings
+import json
+import tempfile
+import time
+import math
 
-ml_lock = threading.Lock()
+ml_lock = threading.RLock()
 
 MODEL_PATH_PREFIX = "online_model"
 SCALER_PATH = "online_scaler.pkl"
+MODEL_BUNDLE_PATH = "online_model_bundle.pkl"
+ML_HEALTH_FILE = "ml_health.json"
+ML_HEALTH_WRITE_INTERVAL = 10
 
 # Ensemble Models (Hội đồng AI - Deep Learning + Linear)
 global_models = [
     SGDClassifier(loss='log_loss', penalty='l2', random_state=42),
-    PassiveAggressiveClassifier(C=1.0, random_state=123),
-    MLPClassifier(hidden_layer_sizes=(64, 32), learning_rate_init=0.01, max_iter=1, random_state=99, warm_start=True)
+    SGDClassifier(loss='hinge', penalty=None, learning_rate='pa1', eta0=1.0, random_state=123),
+    MLPClassifier(hidden_layer_sizes=(64, 32), learning_rate_init=0.01, max_iter=1, random_state=99)
 ]
 global_scaler = StandardScaler()
 is_model_trained = False
 _train_cycle_count = 0
-_last_trained_timestamp = None  # Theo dõi nến cuối cùng đã train
+_last_trained_timestamp = None  # Most recently trained source candle for dashboard display
+_last_trained_timestamps = {}  # Per-symbol cursors for the shared cross-asset model
 MODEL_SAVE_INTERVAL = 30  # Chỉ lưu vào disk mỗi 30 lần train (~10 phút)
 
 # Theo dõi độ quan trọng của Features
 feature_importances = {}
+latest_predictions = {}
+_last_health_write = 0.0
 
 # ===== ONLINE ACCURACY TRACKER =====
 # Đo accuracy real-time: dự đoán vs thực tế
@@ -99,47 +110,226 @@ class OnlineAccuracyTracker:
             return True  # Chưa đủ data để đánh giá
         return self.get_accuracy() >= min_accuracy
 
+    def restore_summary(self, samples, accuracy, correct_predictions=None):
+        """Restore the rolling accuracy state after a process restart.
+
+        The model persists aggregate accuracy rather than raw candle data. A
+        synthetic outcome buffer preserves the same aggregate score and lets
+        normal rolling eviction continue without resetting the evidence to 0.
+        """
+        try:
+            samples = max(0, min(self.buffer_size, int(samples)))
+        except (TypeError, ValueError, OverflowError):
+            samples = 0
+        try:
+            accuracy = min(1.0, max(0.0, float(accuracy)))
+        except (TypeError, ValueError, OverflowError):
+            accuracy = 0.5
+        try:
+            correct = int(correct_predictions)
+        except (TypeError, ValueError, OverflowError):
+            correct = round(samples * accuracy)
+        correct = max(0, min(samples, correct))
+        self.total_count = samples
+        self.correct_count = correct
+        self.predictions = [1] * samples
+        self.actuals = [1] * correct + [0] * (samples - correct)
+        self.pending_predictions = {}
+        self._last_evaluated_timestamp = None
+
 # Global accuracy trackers per symbol
 accuracy_trackers = {}
+
+
+def _load_persisted_accuracy_trackers():
+    """Hydrate accuracy counters before the first health write overwrites them."""
+    try:
+        with open(ML_HEALTH_FILE, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except FileNotFoundError:
+        return
+    except (OSError, json.JSONDecodeError) as exc:
+        logging.warning("Could not restore ML accuracy history: %s", exc)
+        return
+
+    symbols = payload.get("symbols", {}) if isinstance(payload, dict) else {}
+    if not isinstance(symbols, dict):
+        return
+    restored = 0
+    for symbol, snapshot in symbols.items():
+        if not isinstance(snapshot, dict):
+            continue
+        try:
+            samples = int(snapshot.get("samples", 0))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if samples <= 0:
+            continue
+        tracker = OnlineAccuracyTracker()
+        tracker.restore_summary(
+            samples,
+            snapshot.get("accuracy", 0.5),
+            snapshot.get("correct_predictions"),
+        )
+        accuracy_trackers[str(symbol)] = tracker
+        restored += 1
+    if restored:
+        logging.info("Restored ML accuracy history for %s symbols.", restored)
+
 
 def get_accuracy_tracker(symbol):
     if symbol not in accuracy_trackers:
         accuracy_trackers[symbol] = OnlineAccuracyTracker()
     return accuracy_trackers[symbol]
 
-def load_model_from_disk():
-    global global_models, global_scaler, is_model_trained
+
+def get_ml_health_snapshot(now=None):
+    """Build a small, JSON-safe ML status payload for the local dashboard."""
+    now = now or time.time()
+    trackers = {}
+    for symbol, tracker in accuracy_trackers.items():
+        trackers[symbol] = {
+            'accuracy': round(tracker.get_accuracy(), 6),
+            'samples': tracker.total_count,
+            'correct_predictions': tracker.correct_count,
+            'evaluated': tracker.total_count >= 20,
+            'reliable': tracker.is_performing_well(),
+        }
+    top_features = [
+        {'name': name, 'importance': round(float(importance), 4)}
+        for name, importance in sorted(feature_importances.items(), key=lambda item: item[1], reverse=True)[:8]
+    ]
+    return {
+        'updated_at': now,
+        'model_trained': is_model_trained,
+        'last_trained_candle': str(_last_trained_timestamp) if _last_trained_timestamp is not None else None,
+        'trained_symbols': len(_last_trained_timestamps),
+        'symbols': trackers,
+        'latest_predictions': latest_predictions.copy(),
+        'top_features': top_features,
+    }
+
+
+_load_persisted_accuracy_trackers()
+
+
+def _persist_ml_health(force=False):
+    """Write at most once per interval so prediction work stays lightweight."""
+    global _last_health_write
+    now = time.time()
+    if not force and now - _last_health_write < ML_HEALTH_WRITE_INTERVAL:
+        return
+    temp_path = None
     try:
-        if os.path.exists(SCALER_PATH):
-            with open(SCALER_PATH, "rb") as f:
-                global_scaler = pickle.load(f)
-                
-            all_loaded = True
-            for i in range(len(global_models)):
-                path = f"{MODEL_PATH_PREFIX}_{i}.pkl"
-                if os.path.exists(path):
-                    with open(path, "rb") as f:
-                        global_models[i] = pickle.load(f)
-                else:
-                    all_loaded = False
-                    
-            if all_loaded:
-                is_model_trained = True
-                logging.info("🧠 Đã nạp Hội Đồng AI (Ensemble ML) từ ổ cứng.")
-    except Exception as e:
-        logging.error(f"⚠️ Lỗi nạp não bộ AI: {e}")
+        fd, temp_path = tempfile.mkstemp(
+            dir=os.path.dirname(os.path.abspath(ML_HEALTH_FILE)),
+            prefix='.ml-health-',
+            suffix='.json.tmp',
+        )
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(get_ml_health_snapshot(now), handle, indent=2, ensure_ascii=False, allow_nan=False)
+        os.replace(temp_path, ML_HEALTH_FILE)
+        _last_health_write = now
+    except (OSError, TypeError, ValueError) as exc:
+        logging.error(f"Could not persist ML health: {exc}")
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+def _atomic_pickle_dump(payload, path):
+    """Persist one complete ML snapshot without exposing a half-written file."""
+    temp_path = None
+    try:
+        fd, temp_path = tempfile.mkstemp(
+            dir=os.path.dirname(os.path.abspath(path)),
+            prefix='.ml-model-',
+            suffix='.pkl.tmp',
+        )
+        with os.fdopen(fd, "wb") as handle:
+            pickle.dump(payload, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def _load_legacy_model_bundle():
+    """Read the old multi-file format into locals before changing live globals."""
+    paths = [SCALER_PATH, *(f"{MODEL_PATH_PREFIX}_{i}.pkl" for i in range(len(global_models)))]
+    if not all(os.path.exists(path) for path in paths):
+        return None
+    with open(SCALER_PATH, "rb") as handle:
+        scaler = pickle.load(handle)
+    models = []
+    for index in range(len(global_models)):
+        path = f"{MODEL_PATH_PREFIX}_{index}.pkl"
+        with open(path, "rb") as handle:
+            # A legacy ensemble may include an estimator that sklearn can still load
+            # but labels deprecated.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                models.append(pickle.load(handle))
+    return {"models": models, "scaler": scaler}
+
+
+def _apply_loaded_model_bundle(bundle):
+    global global_models, global_scaler, is_model_trained
+    if not isinstance(bundle, dict):
+        raise ValueError("ML bundle must be a dictionary")
+    models = bundle.get("models")
+    scaler = bundle.get("scaler")
+    if not isinstance(models, list) or len(models) != len(global_models) or scaler is None:
+        raise ValueError("ML bundle is incomplete")
+    # ``partial_fit`` already retains learned weights.  Enabling ``warm_start``
+    # on MLPClassifier makes recent sklearn releases reject a normal one-class
+    # online batch after an earlier two-class batch.  Older saved bundles used
+    # warm_start=True, so normalize them as they are loaded as well.
+    for model in models:
+        if isinstance(model, MLPClassifier):
+            model.warm_start = False
+    global_models = models
+    global_scaler = scaler
+    is_model_trained = True
+
+
+def load_model_from_disk():
+    try:
+        if os.path.exists(MODEL_BUNDLE_PATH):
+            with open(MODEL_BUNDLE_PATH, "rb") as handle:
+                bundle = pickle.load(handle)
+            _apply_loaded_model_bundle(bundle)
+            logging.info("🧠 Đã nạp Hội Đồng AI (Ensemble ML) từ gói nguyên tử.")
+            return
+
+        legacy_bundle = _load_legacy_model_bundle()
+        if legacy_bundle is not None:
+            _apply_loaded_model_bundle(legacy_bundle)
+            logging.info("🧠 Đã nạp Hội Đồng AI (Ensemble ML) từ định dạng cũ.")
+    except (OSError, EOFError, pickle.UnpicklingError, ValueError, TypeError) as exc:
+        logging.warning("Could not load persisted ML model; retraining safely: %s", exc)
+    except Exception as exc:
+        logging.error(f"⚠️ Lỗi nạp não bộ AI: {exc}")
+
 
 def save_model_to_disk():
+    if not is_model_trained:
+        return
     try:
-        if is_model_trained:
-            with open(SCALER_PATH, "wb") as f:
-                pickle.dump(global_scaler, f)
-            for i, model in enumerate(global_models):
-                path = f"{MODEL_PATH_PREFIX}_{i}.pkl"
-                with open(path, "wb") as f:
-                    pickle.dump(model, f)
-    except Exception as e:
-        logging.error(f"⚠️ Lỗi lưu não bộ AI: {e}")
+        _atomic_pickle_dump(
+            {
+                "schema_version": 1,
+                "saved_at": time.time(),
+                "models": global_models,
+                "scaler": global_scaler,
+            },
+            MODEL_BUNDLE_PATH,
+        )
+    except (OSError, pickle.PickleError, TypeError, ValueError) as exc:
+        logging.error(f"⚠️ Lỗi lưu não bộ AI: {exc}")
+    except Exception as exc:
+        logging.error(f"⚠️ Lỗi lưu não bộ AI: {exc}")
 
 load_model_from_disk()
 
@@ -181,11 +371,19 @@ def _prepare_features(df):
         df_ml[f'{feat}_lag0'] = df_ml[feat]
         df_ml[f'{feat}_lag1'] = df_ml[feat].shift(1)
         
-    df_ml['target'] = np.where(df_ml['return'].shift(-1) > 0, 1, 0)
-    df_ml = df_ml.dropna()
+    # Keep the current, still-forming candle out of the label set. ``np.where``
+    # would turn its missing future return into a false 0 label, which quietly
+    # teaches the model that every unfinished candle is bearish.
+    future_return = df_ml['return'].shift(-1)
+    df_ml['target'] = np.where(
+        future_return.notna(),
+        (future_return > 0).astype(int),
+        np.nan,
+    )
+    df_ml = df_ml.replace([np.inf, -np.inf], np.nan).dropna()
     
     ml_features = [col for col in df_ml.columns if '_lag' in col]
-    return df_ml[ml_features], df_ml['target'], ml_features
+    return df_ml[ml_features], df_ml['target'].astype(int), ml_features
 
 def track_feature_importance(feature_names, model):
     """Lưu lại trọng số tuyệt đối của các features để biết cái nào quan trọng nhất"""
@@ -201,32 +399,46 @@ def track_feature_importance(feature_names, model):
                 else:
                     feature_importances[name] = importance
 
-def train_online_model(df):
+def train_online_model(df, symbol=None):
     with ml_lock:
-        return _train_online_model_internal(df)
+        return _train_online_model_internal(df, symbol)
 
-def _train_online_model_internal(df):
+def _train_online_model_internal(df, symbol=None):
     """Tiến Hóa Toán Học (Online Machine Learning) với Ensemble Models"""
     global global_models, global_scaler, is_model_trained, _train_cycle_count, _last_trained_timestamp
     try:
         if len(df) < 50: return
-        
-        # Chỉ train 1 lần cho mỗi nến đóng (tránh overfit do train lặp đi lặp lại cùng 1 data)
-        current_closed_time = df.iloc[-2]['timestamp']
-        if _last_trained_timestamp == current_closed_time:
-            return
-        _last_trained_timestamp = current_closed_time
-        
+
         X, y, feature_names = _prepare_features(df)
         
-        # ALGO FIX: Loại bỏ 2 nến cuối cùng (nến chưa đóng và nến đích tương ứng của nó)
-        # để đảm bảo mô hình chỉ học trên dữ liệu đã hoàn thành 100% (tránh Data Label Leakage)
-        X_train = X.iloc[:-2]
-        y_train = y.iloc[:-2]
+        # The final feature row is the most recently closed candle, whose target
+        # is the still-forming candle. Reserve it for inference and train only on
+        # fully closed source/target pairs.
+        X_train = X.iloc[:-1]
+        y_train = y.iloc[:-1]
+        if len(X_train) < 2:
+            return
+
+        # The ensemble is intentionally shared across the configured assets, but
+        # each asset needs its own cursor. A single global timestamp caused the
+        # first worker to train while every other symbol silently skipped its
+        # newly closed candle.
+        training_key = str(symbol) if symbol is not None else '__global__'
+        source_timestamps = df.loc[X_train.index, 'timestamp']
+        last_source_timestamp = _last_trained_timestamps.get(training_key)
+        if last_source_timestamp is not None:
+            new_rows = source_timestamps > last_source_timestamp
+            X_train = X_train.loc[new_rows]
+            y_train = y_train.loc[new_rows]
+            source_timestamps = source_timestamps.loc[new_rows]
+        if X_train.empty:
+            return
         
         if not is_model_trained:
             X_scaled = global_scaler.fit_transform(X_train)
             for model in global_models:
+                if isinstance(model, MLPClassifier):
+                    model.warm_start = False
                 model.partial_fit(X_scaled, y_train, classes=np.array([0, 1]))
             is_model_trained = True
             save_model_to_disk()
@@ -235,10 +447,15 @@ def _train_online_model_internal(df):
             global_scaler.partial_fit(X_train)
             X_scaled = global_scaler.transform(X_train)
             for model in global_models:
+                if isinstance(model, MLPClassifier):
+                    model.warm_start = False
                 model.partial_fit(X_scaled, y_train)
         
         # Theo dõi Feature Importance từ mô hình đầu tiên
         track_feature_importance(feature_names, global_models[0])
+
+        _last_trained_timestamps[training_key] = source_timestamps.iloc[-1]
+        _last_trained_timestamp = source_timestamps.iloc[-1]
             
         _train_cycle_count += 1
         if _train_cycle_count % MODEL_SAVE_INTERVAL == 0:
@@ -249,6 +466,8 @@ def _train_online_model_internal(df):
                 top_features = sorted(feature_importances.items(), key=lambda x: x[1], reverse=True)[:3]
                 top_str = ", ".join([f"{k} ({v:.1f}%)" for k, v in top_features])
                 logging.info(f"💾 [ML] Đã lưu Hội Đồng AI. Top Features: {top_str}")
+
+        _persist_ml_health()
         
     except Exception as e:
         logging.error(f"Lỗi Online Training: {e}")
@@ -264,17 +483,20 @@ def _predict_next_candle_internal(symbol, df):
     try:
         X, y, _ = _prepare_features(df)
         
-        # ALGO FIX: Dùng nến gần nhất đã đóng hoàn toàn (N-2) thay vì nến đang mở (N-1)
-        current_data = X.iloc[-2:-1]
+        if X.empty:
+            raise ValueError("Not enough completed candles for an ML prediction")
+
+        # ``_prepare_features`` removes the still-forming final candle, so the
+        # final row now belongs to the most recently closed candle.
+        current_data = X.iloc[-1:]
         
         if not is_model_trained:
-            train_online_model(df)
+            train_online_model(df, symbol=symbol)
         
         # Cập nhật accuracy tracker: Kiểm chứng dự đoán lần trước với kết quả hiện tại
         if len(df) >= 3:
-            # Nến vừa đóng xong là iloc[-2], nến trước đó là iloc[-3]
-            # Dự đoán được đưa ra lúc iloc[-1] là iloc[-3] (source_candle)
-            # Kết quả thực tế là return của iloc[-2] (target_candle)
+            # The last closed candle is the result of the prediction recorded
+            # from the candle immediately before it.
             target_candle_timestamp = df.iloc[-2]['timestamp']
             source_candle_timestamp = df.iloc[-3]['timestamp']
             prev_return = (df.iloc[-2]['close'] - df.iloc[-3]['close']) / df.iloc[-3]['close']
@@ -294,18 +516,24 @@ def _predict_next_candle_internal(symbol, df):
                 probs.append(prob)
                 
         # Ensemble Prediction
-        avg_prob = float(np.mean(probs))
+        if not probs or not all(math.isfinite(float(probability)) for probability in probs):
+            raise ValueError("ML ensemble returned a non-finite probability")
+        avg_prob = min(1.0, max(0.0, float(np.mean(probs))))
         
         # CONFIDENCE SCORE: Dựa trên sự đồng thuận của 3 models
         # std thấp = 3 models đồng ý = confidence cao
         # std cao = 3 models bất đồng = confidence thấp
         prob_std = float(np.std(probs))
+        if not math.isfinite(prob_std):
+            raise ValueError("ML ensemble returned a non-finite confidence")
         # Chuyển std thành confidence score (0-1): std=0 → conf=1, std=0.3 → conf=0.4
         confidence = max(0.0, 1.0 - (prob_std * 3.0))  # Scale factor 3x
         
-        # Lưu prediction để kiểm chứng ở vòng lặp sau
-        current_candle_timestamp = df.iloc[-1]['timestamp']
-        tracker.record_prediction(avg_prob, current_candle_timestamp)
+        # Record the prediction against the closed source candle. On the next
+        # candle it can be matched to the realized return without an off-by-one.
+        source_candle_timestamp = df.iloc[-2]['timestamp']
+        target_candle_timestamp = df.iloc[-1]['timestamp']
+        tracker.record_prediction(avg_prob, source_candle_timestamp)
         
         # Cảnh báo nếu accuracy quá thấp
         current_accuracy = tracker.get_accuracy()
@@ -315,12 +543,22 @@ def _predict_next_candle_internal(symbol, df):
                 f"trên {tracker.total_count} lần. Cân nhắc giảm trọng số ML."
             )
         
-        return {
+        result = {
             'prob': avg_prob,
             'confidence': confidence,
             'accuracy': current_accuracy,
             'is_reliable': tracker.is_performing_well()
         }
+        latest_predictions[symbol] = {
+            'prob': round(avg_prob, 6),
+            'confidence': round(confidence, 6),
+            'accuracy': round(current_accuracy, 6),
+            'reliable': result['is_reliable'],
+            'target_candle': str(target_candle_timestamp),
+            'updated_at': time.time(),
+        }
+        _persist_ml_health()
+        return result
         
     except Exception as e:
         logging.error(f"Lỗi AI ML Predict: {e}")

@@ -1,4 +1,5 @@
 import logging
+import math
 from ta.trend import ADXIndicator
 
 def detect_market_regime(df):
@@ -15,12 +16,14 @@ def detect_market_regime(df):
     try:
         # 1. Tính ADX để đo sức mạnh xu hướng (sử dụng nến đã đóng)
         adx_indicator = ADXIndicator(high=df['high'], low=df['low'], close=df['close'], window=14)
-        adx = adx_indicator.adx().iloc[-2]
+        adx = float(adx_indicator.adx().iloc[-2])
         
         # 2. Tính Volatility (Dựa trên độ lệch chuẩn của giá so với SMA)
         sma = df['close'].rolling(20).mean()
         volatility = (df['close'].rolling(20).std() / sma) * 100
-        current_vol = volatility.iloc[-2]
+        current_vol = float(volatility.iloc[-2])
+        if not math.isfinite(adx) or not math.isfinite(current_vol):
+            return 'UNKNOWN'
         
         # 3. Phân loại Regime
         if adx > 25:

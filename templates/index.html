@@ -1,288 +1,936 @@
-<!DOCTYPE html>
-<html>
+<!doctype html>
+<html lang="vi">
 <head>
-    <meta charset="UTF-8">
-    <title>Quản lý Bot Giao Dịch</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Bot Chung Khoan</title>
     <style>
-        body { font-family: Arial, sans-serif; margin: 40px; background: #f9f9f9; color: #333; }
-        .container { max-width: 800px; margin: auto; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 0 10px rgba(0,0,0,0.1); }
-        h1 { border-bottom: 2px solid #eee; padding-bottom: 10px; }
-        .status { font-size: 20px; font-weight: bold; margin-bottom: 20px; }
-        .status span { color: red; }
-        .status span.online { color: green; }
-        
-        button { font-size: 18px; padding: 15px 30px; cursor: pointer; border: none; border-radius: 5px; color: white; font-weight: bold; }
-        .btn-start { background-color: #28a745; }
-        .btn-stop { background-color: #dc3545; }
-        .btn-start:hover { background-color: #218838; }
-        .btn-stop:hover { background-color: #c82333; }
-        .btn-toggle-fixed { width: 220px; text-align: center; }
-        
-        
-        .box { border: 1px solid #ddd; padding: 15px; margin-top: 20px; border-radius: 5px; background: #fdfdfd; }
-        table { width: 100%; border-collapse: collapse; margin-top: 10px; }
-        th, td { border: 1px solid #ccc; padding: 10px; text-align: left; }
-        th { background: #f1f1f1; }
-        .profit { color: green; font-weight: bold; }
-        .loss { color: red; font-weight: bold; }
+        :root {
+            --canvas: #f4f6f3;
+            --surface: #ffffff;
+            --line: #d8ded8;
+            --ink: #1f2a25;
+            --muted: #66736b;
+            --green: #18734d;
+            --green-soft: #e5f3ea;
+            --red: #b44337;
+            --red-soft: #f9e9e6;
+            --gold: #9b6b17;
+            --gold-soft: #f9f0d8;
+            --teal: #17747b;
+            --teal-soft: #e2f2f3;
+            --violet: #695493;
+            --violet-soft: #eeeaf7;
+        }
 
-        /* Cài đặt */
-        .settings-group { margin-bottom: 15px; font-size: 16px; }
-        .settings-group label { margin-right: 20px; cursor: pointer; font-weight: bold; }
-        .btn-save { background-color: #007bff; font-size: 14px; padding: 10px 20px; margin-top: 10px; }
-        .btn-save:hover { background-color: #0056b3; }
-        input[type="range"] { width: 100%; max-width: 300px; }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            min-width: 320px;
+            background: var(--canvas);
+            color: var(--ink);
+            font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            font-size: 14px;
+            letter-spacing: 0;
+        }
+        button, input { font: inherit; }
+        button {
+            min-height: 36px;
+            border: 1px solid transparent;
+            border-radius: 6px;
+            padding: 0 13px;
+            cursor: pointer;
+            font-weight: 650;
+            transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+        }
+        button:disabled { cursor: wait; opacity: .56; }
+        .app-shell { width: min(1480px, calc(100% - 32px)); margin: 0 auto; }
+        .topbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 18px;
+            padding: 22px 0 17px;
+            border-bottom: 1px solid var(--line);
+        }
+        .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+        .brand-mark {
+            width: 34px;
+            height: 34px;
+            display: grid;
+            place-items: center;
+            border: 1px solid #b8cabe;
+            border-radius: 6px;
+            color: var(--green);
+            background: var(--surface);
+            font-weight: 800;
+        }
+        h1, h2, h3, p { margin: 0; }
+        h1 { font-size: 19px; font-weight: 720; }
+        .subtle { margin-top: 3px; color: var(--muted); font-size: 12px; }
+        .top-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            min-height: 28px;
+            padding: 0 9px;
+            border: 1px solid var(--line);
+            border-radius: 999px;
+            background: var(--surface);
+            color: var(--muted);
+            font-size: 12px;
+            font-weight: 700;
+        }
+        .badge.paper { border-color: #b7d9c4; background: var(--green-soft); color: var(--green); }
+        .badge.live { border-color: #edc0ba; background: var(--red-soft); color: var(--red); }
+        .btn-primary { background: var(--green); color: white; }
+        .btn-primary:hover { background: #0f613f; }
+        .btn-danger { background: var(--red); color: white; }
+        .btn-danger:hover { background: #97372d; }
+        .btn-neutral { border-color: var(--line); background: var(--surface); color: var(--ink); }
+        .btn-neutral:hover { border-color: #aeb9b0; background: #f8faf8; }
+        .btn-violet { border-color: #cfc5e5; background: var(--violet-soft); color: var(--violet); }
+        .btn-violet:hover { background: #e4def2; }
+        .btn-gold { border-color: #ead8a9; background: var(--gold-soft); color: var(--gold); }
+        .btn-gold:hover { background: #f4e6bd; }
+        .bot-toggle { min-width: 124px; }
+        .tabs { display: flex; gap: 4px; overflow-x: auto; border-bottom: 1px solid var(--line); }
+        .tab {
+            min-height: 42px;
+            padding: 0 14px;
+            border: 0;
+            border-bottom: 2px solid transparent;
+            border-radius: 0;
+            background: transparent;
+            color: var(--muted);
+            font-weight: 650;
+        }
+        .tab:hover { color: var(--ink); background: #e9eeea; }
+        .tab.active { color: var(--green); border-bottom-color: var(--green); }
+        main { padding: 20px 0 38px; }
+        .panel { display: none; }
+        .panel.active { display: block; }
+        .metric-grid {
+            display: grid;
+            grid-template-columns: repeat(6, minmax(0, 1fr));
+            gap: 10px;
+            margin-bottom: 22px;
+        }
+        .metric {
+            min-height: 100px;
+            padding: 14px;
+            border: 1px solid var(--line);
+            border-radius: 7px;
+            background: var(--surface);
+        }
+        .metric-label { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; }
+        .metric-value { margin-top: 9px; font-size: 23px; font-weight: 720; line-height: 1; overflow-wrap: anywhere; }
+        .metric-note { margin-top: 8px; color: var(--muted); font-size: 11px; line-height: 1.35; }
+        .metric-help {
+            position: relative;
+            display: inline-grid;
+            place-items: center;
+            width: 16px;
+            height: 16px;
+            border: 1px solid #aeb9b0;
+            border-radius: 50%;
+            color: #526057;
+            font-family: ui-sans-serif, system-ui, sans-serif;
+            font-size: 10px;
+            font-weight: 760;
+            font-style: normal;
+            line-height: 1;
+            cursor: help;
+        }
+        .metric-help::after {
+            position: absolute;
+            z-index: 8;
+            top: calc(100% + 8px);
+            left: 0;
+            width: max-content;
+            max-width: min(230px, calc(100vw - 48px));
+            padding: 8px 9px;
+            border: 1px solid #b8cabe;
+            border-radius: 6px;
+            background: #ffffff;
+            box-shadow: 0 7px 18px rgba(24, 41, 31, .14);
+            color: #314038;
+            content: attr(data-tooltip);
+            font-size: 11px;
+            font-weight: 500;
+            line-height: 1.4;
+            opacity: 0;
+            pointer-events: none;
+            transform: translateY(-3px);
+            transition: opacity 120ms ease, transform 120ms ease;
+            visibility: hidden;
+        }
+        .metric-help:hover::after, .metric-help:focus-visible::after { opacity: 1; transform: translateY(0); visibility: visible; }
+        .metric-help:focus-visible { outline: 2px solid #17747b; outline-offset: 2px; }
+        .positive { color: var(--green); }
+        .negative { color: var(--red); }
+        .warning { color: var(--gold); }
+        .section { margin-top: 24px; }
+        .section:first-child { margin-top: 0; }
+        .section-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 10px;
+        }
+        h2 { font-size: 15px; font-weight: 720; }
+        .section-meta { color: var(--muted); font-size: 12px; }
+        .split { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(320px, .85fr); gap: 22px; }
+        .chart-frame { height: 232px; border: 1px solid var(--line); background: var(--surface); }
+        canvas { width: 100%; height: 100%; display: block; }
+        .table-wrap { overflow-x: auto; border: 1px solid var(--line); background: var(--surface); }
+        table { width: 100%; border-collapse: collapse; min-width: 630px; }
+        th, td { padding: 11px 12px; border-bottom: 1px solid #e8ece8; text-align: left; white-space: nowrap; }
+        th { background: #f8faf8; color: var(--muted); font-size: 11px; font-weight: 750; text-transform: uppercase; }
+        tr:last-child td { border-bottom: 0; }
+        td { font-size: 13px; }
+        .empty { color: var(--muted); text-align: center; padding: 22px; }
+        .learning-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(280px, .85fr); gap: 22px; }
+        .learning-summary { margin: 0 0 20px; padding: 12px 14px; border-left: 3px solid var(--teal); background: #f2f7f3; color: #46554b; font-size: 13px; line-height: 1.45; }
+        .learning-summary strong { color: var(--ink); }
+        .data-list { border-top: 1px solid var(--line); }
+        .data-row { display: grid; grid-template-columns: minmax(90px, 1fr) auto; gap: 14px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+        .data-row .label { color: var(--muted); }
+        .data-row .value { font-weight: 680; text-align: right; overflow-wrap: anywhere; }
+        .data-row.message-row { grid-template-columns: minmax(104px, .7fr) minmax(0, 1.3fr); }
+        .data-row.message-row .value { text-align: left; line-height: 1.4; }
+        .provider-note { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; font-weight: 400; line-height: 1.35; }
+        .feature-list { display: grid; gap: 8px; }
+        .feature { display: grid; grid-template-columns: minmax(110px, 1fr) 1fr auto; gap: 9px; align-items: center; }
+        .feature-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+        .meter { height: 7px; overflow: hidden; border-radius: 3px; background: #e6ece7; }
+        .meter > span { display: block; height: 100%; background: var(--teal); }
+        .feature-value { font-variant-numeric: tabular-nums; font-size: 12px; }
+        .prediction-table { min-width: 860px; }
+        .table-primary { font-weight: 680; }
+        .table-note { margin-top: 3px; color: var(--muted); font-size: 11px; line-height: 1.35; white-space: normal; }
+        .log-list { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+        .log-list li { padding: 9px 0; border-bottom: 1px solid var(--line); color: #49564e; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+        .settings-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px; }
+        .field { margin: 0 0 15px; }
+        .field-label { display: block; margin-bottom: 8px; color: var(--muted); font-size: 12px; font-weight: 680; }
+        .choice-row { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; }
+        .choice { display: inline-flex; align-items: center; gap: 7px; }
+        .choice input { width: 16px; height: 16px; accent-color: var(--green); }
+        input[type="range"] { width: min(100%, 360px); accent-color: var(--green); }
+        .range-value { margin-left: 9px; color: var(--green); font-weight: 720; }
+        .field-note { margin: 7px 0 0; color: var(--muted); font-size: 12px; line-height: 1.4; }
+        .leverage-list-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-top: 16px; padding-bottom: 8px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+.leverage-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 18px; }
+.leverage-item { display: grid; grid-template-columns: minmax(58px, 1fr) minmax(92px, 96px); gap: 8px; align-items: start; padding: 8px 0; border-bottom: 1px solid #e8ece8; font-size: 12px; }
+.leverage-symbol { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.leverage-value { min-width: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.leverage-value strong { color: var(--ink); font-size: 13px; }
+.leverage-value small { display: block; max-width: 96px; margin-top: 2px; color: var(--muted); font-size: 10px; line-height: 1.3; }
+        .button-row { display: flex; gap: 8px; flex-wrap: wrap; }
+        .toast {
+            position: fixed;
+            right: 18px;
+            bottom: 18px;
+            max-width: min(420px, calc(100vw - 36px));
+            padding: 11px 13px;
+            border: 1px solid var(--line);
+            border-radius: 7px;
+            background: var(--surface);
+            box-shadow: 0 8px 24px rgba(24, 41, 31, .14);
+            color: var(--ink);
+            opacity: 0;
+            pointer-events: none;
+            transform: translateY(8px);
+            transition: opacity 130ms ease, transform 130ms ease;
+        }
+        .toast.show { opacity: 1; transform: translateY(0); }
+        .toast.error { border-color: #e5b2aa; color: var(--red); }
+        @media (max-width: 1100px) { .metric-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+        @media (max-width: 760px) {
+            .app-shell { width: min(100% - 22px, 1480px); }
+            .topbar, .split, .learning-grid, .settings-layout { grid-template-columns: minmax(0, 1fr); display: grid; }
+            .topbar { align-items: start; }
+            .top-actions { justify-content: flex-start; }
+            .split > *, .learning-grid > *, .settings-layout > * { min-width: 0; }
+            .table-wrap { max-width: 100%; }
+            .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+            .metric { min-height: 92px; padding: 12px; }
+            .metric-value { font-size: 20px; }
+            .leverage-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+            .section { margin-top: 20px; }
+            .chart-frame { height: 205px; }
+        }
     </style>
 </head>
 <body>
+    <div class="app-shell">
+        <header class="topbar">
+            <div class="brand">
+                <div class="brand-mark" aria-hidden="true">B</div>
+                <div>
+                    <h1>Bot Chung Khoan</h1>
+                    <p class="subtle" id="runtime-label">Đang tải trạng thái</p>
+                </div>
+            </div>
+            <div class="top-actions">
+                <span class="badge" id="mode-badge">PAPER</span>
+                <span class="badge" id="bot-state">DỪNG</span>
+                <button class="btn-primary bot-toggle" id="bot-toggle" type="button" onclick="toggleBot()">Bật bot</button>
+            </div>
+        </header>
 
-<div class="container">
-    <h1>Hệ Thống Bot Giao Dịch Trí Tuệ Nhân Tạo</h1>
-    
-    <!-- KHU VỰC ĐIỀU KHIỂN -->
-    <div class="status">
-        Trạng thái Bot: <span id="status-text">ĐANG TẮT</span>
-    </div>
-    
-    <div>
-        <button id="btn-toggle" class="btn-start btn-toggle-fixed" onclick="toggleBot()">BẬT BOT NGAY</button>
-        <button id="btn-skynet" style="background-color: #8a2be2; margin-left: 10px;" onclick="triggerSkynet()">🧬 ÉP TIẾN HÓA NGAY (THỦ CÔNG)</button>
-        <button id="btn-skynet-approve" style="background-color: #ff8c00; margin-left: 10px;" onclick="approveSkynet()">✅ DUYỆT CODE MỚI</button>
-    </div>
+        <nav class="tabs" role="tablist" aria-label="Bot dashboard views">
+            <button class="tab active" type="button" role="tab" data-tab="overview">Tổng quan</button>
+            <button class="tab" type="button" role="tab" data-tab="learning">Học tập</button>
+            <button class="tab" type="button" role="tab" data-tab="activity">Hoạt động</button>
+            <button class="tab" type="button" role="tab" data-tab="settings">Cài đặt</button>
+        </nav>
 
-    <!-- KHU VỰC CÀI ĐẶT -->
-    <div class="box">
-        <h3 style="margin-top: 0;">⚙️ Cài đặt chiến thuật</h3>
-        <div class="settings-group">
-            <span>Chọn nơi đánh: </span>
-            <label><input type="checkbox" id="chk-spot"> Chơi SPOT (An toàn)</label>
-            <label><input type="checkbox" id="chk-futures"> Chơi FUTURES (Đòn bẩy)</label>
-        </div>
-        <div class="settings-group">
-            <label>Kéo đòn bẩy Futures: <span id="lev-val" style="color: #007bff; font-size: 18px;">10x</span></label>
-            <br>
-            <input type="range" id="slider-leverage" min="1" max="100" value="10" oninput="document.getElementById('lev-val').innerText = this.value + 'x'">
-        </div>
-        <button class="btn-save" onclick="saveSettings()">LƯU CÀI ĐẶT MỚI NHẤT</button>
-    </div>
+        <main>
+            <section class="panel active" id="panel-overview" role="tabpanel">
+                <div class="metric-grid">
+                    <article class="metric"><div class="metric-label">Lời/lỗ gần đây <span class="metric-help" tabindex="0" role="img" aria-label="Tổng lời hoặc lỗ của 50 lệnh đã chốt gần nhất." data-tooltip="Tổng lời hoặc lỗ của 50 lệnh đã chốt gần nhất.">i</span></div><div class="metric-value" id="metric-pnl">--</div><div class="metric-note" id="metric-pnl-note">Từ 50 lệnh đã chốt gần nhất</div></article>
+                    <article class="metric"><div class="metric-label">Tỷ lệ lệnh có lời <span class="metric-help" tabindex="0" role="img" aria-label="Tỷ lệ số lệnh đã chốt có lời trong tổng số lệnh đã chốt." data-tooltip="Tỷ lệ số lệnh đã chốt có lời trong tổng số lệnh đã chốt.">i</span></div><div class="metric-value" id="metric-win-rate">--</div><div class="metric-note" id="metric-sample">--</div></article>
+                    <article class="metric"><div class="metric-label">Hiệu quả lời/lỗ <span class="metric-help" tabindex="0" role="img" aria-label="So sánh tổng tiền lời với tổng tiền lỗ. Trên 1 là lời nhiều hơn lỗ." data-tooltip="So sánh tổng tiền lời với tổng tiền lỗ. Trên 1 là lời nhiều hơn lỗ.">i</span></div><div class="metric-value" id="metric-profit-factor">--</div><div class="metric-note">Trên 1 là lời nhiều hơn lỗ</div></article>
+                    <article class="metric"><div class="metric-label">Mức giảm mạnh nhất <span class="metric-help" tabindex="0" role="img" aria-label="Mức vốn từng giảm từ đỉnh gần nhất xuống đáy. Càng thấp càng tốt." data-tooltip="Mức vốn từng giảm từ đỉnh gần nhất xuống đáy. Càng thấp càng tốt.">i</span></div><div class="metric-value" id="metric-drawdown">--</div><div class="metric-note">Giảm từ đỉnh vốn gần nhất</div></article>
+                    <article class="metric"><div class="metric-label">Độ ổn định lợi nhuận <span class="metric-help" tabindex="0" role="img" aria-label="Điểm đo lợi nhuận có đều hay không. Càng cao, kết quả càng ổn định." data-tooltip="Điểm đo lợi nhuận có đều hay không. Càng cao, kết quả càng ổn định.">i</span></div><div class="metric-value" id="metric-sharpe">--</div><div class="metric-note">Càng cao, kết quả càng đều</div></article>
+                    <article class="metric"><div class="metric-label">Tổng vốn mô phỏng <span class="metric-help" tabindex="0" role="img" aria-label="Giá trị vốn giả lập hiện tại, gồm vốn ban đầu và lời hoặc lỗ đã ghi nhận." data-tooltip="Giá trị vốn giả lập hiện tại, gồm vốn ban đầu và lời hoặc lỗ đã ghi nhận.">i</span></div><div class="metric-value" id="metric-equity">--</div><div class="metric-note" id="metric-equity-note">--</div></article>
+                </div>
 
-    <!-- KHU VỰC BÁO CÁO LỢI NHUẬN -->
-    <div class="box">
-        <h3>💰 Lợi nhuận ngày hôm nay (PnL)</h3>
-        <p style="font-size: 24px; font-weight: bold; margin: 0;" id="today-pnl">0.00 $</p>
-    </div>
-    
-    <!-- KHU VỰC PERFORMANCE METRICS -->
-    <div class="box">
-        <h3>📊 Hiệu Suất Giao Dịch (Rolling 50 lệnh)</h3>
-        <div style="display:flex; gap:30px; flex-wrap:wrap;">
-            <div><span style="color:#888;font-size:13px;">Win Rate</span><br><strong id="win-rate" style="font-size:22px;color:#28a745;">N/A</strong></div>
-            <div><span style="color:#888;font-size:13px;">Tổng Lệnh</span><br><strong id="total-trades" style="font-size:22px;">0 lệnh</strong></div>
-        </div>
-    </div>
+                <div class="split">
+                    <section class="section">
+                        <div class="section-head"><h2>Biểu đồ vốn mô phỏng</h2><span class="section-meta" id="equity-meta">--</span></div>
+                        <div class="chart-frame"><canvas id="equity-chart" aria-label="Biểu đồ vốn mô phỏng"></canvas></div>
+                    </section>
+                    <section class="section">
+                        <div class="section-head"><h2>Vị thế mô phỏng</h2><span class="section-meta" id="positions-meta">--</span></div>
+                        <div class="table-wrap">
+                            <table><thead><tr><th>Coin</th><th>Thị trường</th><th>Loại</th><th>Vốn</th><th>Giá TB</th><th>SL / TP</th></tr></thead><tbody id="positions-body"></tbody></table>
+                        </div>
+                    </section>
+                </div>
+            </section>
 
-    <!-- KHU VỰC LỆNH ĐANG CHẠY -->
-    <div class="box">
-        <h3>💼 Các lệnh đang chạy</h3>
-        <table>
-            <thead>
-                <tr>
-                    <th>Đồng Coin</th>
-                    <th>Nơi Đánh</th>
-                    <th>Loại Lệnh</th>
-                    <th>Vốn đang vào</th>
-                    <th>Giá Mua/Bán</th>
-                </tr>
-            </thead>
-            <tbody id="positions-body">
-                <tr><td colspan="5" style="text-align: center;">Chưa có lệnh nào</td></tr>
-            </tbody>
-        </table>
+            <section class="panel" id="panel-learning" role="tabpanel">
+                <div class="learning-summary" id="learning-summary" role="status">Đang tổng hợp tình trạng học của bot...</div>
+                <section class="section">
+                    <div class="section-head"><h2>Cách bot ra quyết định</h2><span class="section-meta" id="decision-policy-state">--</span></div>
+                    <div class="data-list" id="decision-policy"></div>
+                </section>
+                <section class="section">
+                    <div class="section-head"><h2>Điều kiện trước khi dùng tiền thật</h2><span class="section-meta" id="readiness-state">--</span></div>
+                    <div class="metric-grid" style="grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:18px;">
+                        <article class="metric"><div class="metric-label">Tiến độ kiểm tra</div><div class="metric-value" id="readiness-progress">--</div><div class="metric-note" id="readiness-progress-note">--</div></article>
+                        <article class="metric"><div class="metric-label">Lệnh paper đã chốt</div><div class="metric-value" id="readiness-trades">--</div><div class="metric-note" id="readiness-trades-note">--</div></article>
+                        <article class="metric"><div class="metric-label">Thời gian quan sát</div><div class="metric-value" id="readiness-days">--</div><div class="metric-note" id="readiness-days-note">--</div></article>
+                        <article class="metric"><div class="metric-label">Quyết định</div><div class="metric-value" id="readiness-decision">--</div><div class="metric-note" id="readiness-decision-note">--</div></article>
+                    </div>
+                    <div class="data-list" id="readiness-checklist"></div>
+                </section>
+                <div class="learning-grid">
+                    <section class="section">
+                        <div class="section-head"><h2>Tình trạng học của bot</h2><span class="section-meta" id="ml-updated">--</span></div>
+                        <div class="metric-grid" style="grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:18px;">
+                            <article class="metric"><div class="metric-label">Mô hình dự đoán <span class="metric-help" tabindex="0" role="img" aria-label="Cho biết bot đã tạo mô hình dự đoán từ dữ liệu giá hay chưa." data-tooltip="Cho biết bot đã tạo mô hình dự đoán từ dữ liệu giá hay chưa.">i</span></div><div class="metric-value" id="ml-model">--</div><div class="metric-note" id="ml-model-note">--</div></article>
+                            <article class="metric"><div class="metric-label">Độ đúng khi kiểm tra <span class="metric-help" tabindex="0" role="img" aria-label="Tỷ lệ dự đoán đúng khi bot so với kết quả nến sau đó. Đây chỉ là tham khảo, không bảo đảm lợi nhuận." data-tooltip="Tỷ lệ dự đoán đúng khi bot so với kết quả nến sau đó. Đây chỉ là tham khảo, không bảo đảm lợi nhuận.">i</span></div><div class="metric-value" id="ml-accuracy">--</div><div class="metric-note" id="ml-accuracy-note">--</div></article>
+                            <article class="metric"><div class="metric-label">Lần kiểm tra <span class="metric-help" tabindex="0" role="img" aria-label="Số lần bot đã đối chiếu dự đoán với kết quả thực tế. Càng nhiều thì đánh giá càng đáng tin hơn." data-tooltip="Số lần bot đã đối chiếu dự đoán với kết quả thực tế. Càng nhiều thì đánh giá càng đáng tin hơn.">i</span></div><div class="metric-value" id="ml-samples">--</div><div class="metric-note" id="ml-samples-note">--</div></article>
+                            <article class="metric"><div class="metric-label">Coin đủ mẫu đánh giá <span class="metric-help" tabindex="0" role="img" aria-label="Số coin đã có ít nhất 20 lần kiểm tra riêng. Chỉ khi đủ mẫu mới nên dùng để đánh giá chất lượng dự đoán." data-tooltip="Số coin đã có ít nhất 20 lần kiểm tra riêng. Chỉ khi đủ mẫu mới nên dùng để đánh giá chất lượng dự đoán.">i</span></div><div class="metric-value" id="ml-reliable">--</div><div class="metric-note" id="ml-reliable-note">--</div></article>
+                        </div>
+                        <div class="section-head"><h2>Yếu tố bot ưu tiên khi đánh giá</h2><span class="section-meta" id="feature-meta">--</span></div>
+                        <div class="feature-list" id="feature-list"></div>
+                    </section>
+                    <section class="section">
+                        <div class="section-head"><h2>Bot đang tự điều chỉnh thế nào?</h2><span class="section-meta" id="adaptive-regime">--</span></div>
+                        <div class="data-list" id="adaptive-params"></div>
+                        <div class="section-head" style="margin-top:24px;"><h2>Cổng quyết định cục bộ</h2><span class="section-meta" id="ai-state">--</span></div>
+                        <div class="data-list" id="ai-details"></div>
+                        <div class="section-head" style="margin-top:24px;"><h2>AI API bên ngoài</h2><span class="section-meta" id="ai-providers-summary">--</span></div>
+                        <div class="data-list" id="ai-providers"></div>
+                    </section>
+                </div>
+                <section class="section">
+                    <div class="section-head"><h2>Lịch sử bot tự điều chỉnh</h2><span class="section-meta">20 lần gần đây</span></div>
+                    <div class="table-wrap"><table><thead><tr><th>Thời điểm</th><th>Thị trường</th><th>Dừng lỗ</th><th>Chốt lời</th><th>Bộ lọc giá</th><th>Quy mô lệnh</th><th>Lệnh có lời</th><th>Số lệnh</th></tr></thead><tbody id="adaptive-history"></tbody></table></div>
+                </section>
+                <section class="section">
+                    <div class="section-head"><h2>Dự đoán giá ngắn hạn</h2><span class="section-meta">Nến kế tiếp · chỉ để tham khảo</span></div>
+                    <div class="table-wrap"><table class="prediction-table"><thead><tr><th>Coin</th><th>Nhận định ngắn hạn</th><th>Mức tự tin</th><th>Dữ liệu kiểm tra</th><th>Nên xem thế nào?</th><th>Cập nhật</th></tr></thead><tbody id="predictions-body"></tbody></table></div>
+                </section>
+            </section>
+
+            <section class="panel" id="panel-activity" role="tabpanel">
+                <section class="section">
+                    <div class="section-head"><h2>Paper ledger</h2><span class="section-meta">12 sự kiện gần nhất</span></div>
+                    <div class="table-wrap"><table><thead><tr><th>Thời gian</th><th>Coin</th><th>Loại</th><th>Sự kiện</th><th>Mode</th><th>PnL</th><th>%</th></tr></thead><tbody id="ledger-body"></tbody></table></div>
+                </section>
+                <section class="section">
+                    <div class="section-head"><h2>Runtime log</h2><span class="section-meta" id="log-count">--</span></div>
+                    <ul class="log-list" id="log-list"></ul>
+                </section>
+            </section>
+
+            <section class="panel" id="panel-settings" role="tabpanel">
+                <div class="settings-layout">
+                    <section class="section">
+                        <div class="section-head"><h2>Thị trường</h2><span class="section-meta" id="settings-mode">--</span></div>
+                        <div class="field"><span class="field-label">Nơi giao dịch</span><div class="choice-row"><label class="choice"><input type="radio" name="market" id="chk-spot" value="spot"> Spot</label><label class="choice"><input type="radio" name="market" id="chk-futures" value="futures"> Futures</label></div></div>
+                        <div class="field" id="leverage-field"><label class="field-label" for="slider-leverage">Mức đòn bẩy yêu cầu <span class="range-value" id="lev-val">10x</span></label><input type="range" id="slider-leverage" min="1" max="125" value="10"><p class="field-note">Mỗi coin chỉ dùng mức Binance cho phép. Khi đang Paper, trần riêng của hợp đồng cần API Binance để xác minh.</p><div class="leverage-list-head"><span>Đòn bẩy theo Binance</span><span id="leverage-list-meta">--</span></div><div class="leverage-list" id="leverage-list"></div></div>
+                        <div class="button-row"><button class="btn-primary" type="button" onclick="saveSettings()">Lưu cài đặt</button></div>
+                    </section>
+                    <section class="section">
+                        <div class="section-head"><h2>Thao tác thủ công</h2><span class="section-meta">Yêu cầu duyệt</span></div>
+                        <div class="button-row">
+                            <button class="btn-violet" id="btn-skynet" type="button" disabled title="AI tự sửa code đang tắt">AI sửa code đã tắt</button>
+                            <button class="btn-gold" id="btn-skynet-approve" type="button" disabled title="AI tự sửa code đang tắt">Duyệt strategy AI đã tắt</button>
+                            <button class="btn-neutral" id="btn-arbitrage" type="button" onclick="toggleArbitrage()">Bật arbitrage</button>
+                        </div>
+                    </section>
+                </div>
+            </section>
+        </main>
     </div>
-    
-    <!-- KHU VỰC NHẬT KÝ NGẮN -->
-    <div class="box">
-        <h3>🧠 Hoạt động gần nhất của AI</h3>
-        <ul id="log-list" style="color: #666; font-size: 14px; max-height: 600px; overflow-y: auto; line-height: 1.5;">
-            <li>Đang tải...</li>
-        </ul>
-    </div>
-</div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script>
-    let isRunning = false;
+    <script>
+        let dashboardState = { status: null, data: null, settings: null };
+        let activeTab = 'overview';
+        let refreshBusy = false;
 
-    // Escape HTML to prevent XSS when injecting server data into innerHTML
-    function escapeHtml(str) {
-        return String(str)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#039;');
-    }
-
-    // Load cài đặt từ Server khi mở trang
-    async function loadSettings() {
-        try {
-            const res = await fetch('/api/settings');
-            const settings = await res.json();
-            document.getElementById('chk-spot').checked = settings.trade_spot;
-            document.getElementById('chk-futures').checked = settings.trade_futures;
-            document.getElementById('slider-leverage').value = settings.leverage;
-            document.getElementById('lev-val').innerText = settings.leverage + 'x';
-        } catch (e) {
-            console.error(e);
+        function escapeHtml(value) {
+            return String(value ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#039;');
         }
-    }
 
-    // Gửi cài đặt mới lên Server
-    async function saveSettings() {
-        const payload = {
-            trade_spot: document.getElementById('chk-spot').checked,
-            trade_futures: document.getElementById('chk-futures').checked,
-            leverage: parseInt(document.getElementById('slider-leverage').value)
-        };
-        try {
-            await fetch('/api/settings', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+        function money(value) {
+            const amount = Number(value || 0);
+            return `${amount < 0 ? '-' : ''}$${Math.abs(amount).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+        }
+
+        function percent(value, digits = 1) {
+            return `${(Number(value || 0) * 100).toFixed(digits)}%`;
+        }
+
+        function number(value, digits = 2) {
+            return Number(value || 0).toLocaleString('en-US', { maximumFractionDigits: digits });
+        }
+
+        function timeLabel(value) {
+            const timestamp = Number(value);
+            if (!timestamp) return '--';
+            return new Date(timestamp * 1000).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
+        }
+
+        function classForValue(value) {
+            return Number(value) > 0 ? 'positive' : Number(value) < 0 ? 'negative' : '';
+        }
+
+        function sampleStatusLabel(status) {
+            const labels = {
+                warming_up: 'đang tích lũy dữ liệu',
+                provisional: 'tạm thời',
+                measured: 'đủ dữ liệu',
+                reliable: 'đủ dữ liệu',
+                insufficient: 'chưa đủ dữ liệu'
+            };
+            return labels[status] || 'đang tổng hợp';
+        }
+
+        function learningRegimeLabel(regime) {
+            const labels = {
+                TRENDING: 'Đang có xu hướng',
+                MEAN_REVERTING: 'Đi ngang',
+                HIGH_VOLATILITY: 'Biến động mạnh',
+                UNKNOWN: 'Chưa xác định'
+            };
+            return labels[regime] || 'Chưa xác định';
+        }
+
+        function learningFeatureLabel(feature) {
+            const labels = {
+                return_lag0: 'Mức thay đổi giá hiện tại',
+                return_lag1: 'Mức thay đổi giá (nến trước)',
+                volatility_lag0: 'Mức dao động giá hiện tại',
+                volatility_lag1: 'Mức dao động giá (nến trước)',
+                rsi_lag0: 'Sức mua/bán hiện tại',
+                rsi_lag1: 'Sức mua/bán (nến trước)',
+                macd_lag0: 'Đà tăng/giảm hiện tại',
+                macd_lag1: 'Đà tăng/giảm (nến trước)',
+                macd_signal_lag0: 'Tín hiệu đà giá hiện tại',
+                macd_signal_lag1: 'Tín hiệu đà giá (nến trước)',
+                bollinger_hband_lag0: 'Vùng giá cao hiện tại',
+                bollinger_hband_lag1: 'Vùng giá cao (nến trước)',
+                bollinger_lband_lag0: 'Vùng giá thấp hiện tại',
+                bollinger_lband_lag1: 'Vùng giá thấp (nến trước)',
+                atr_lag0: 'Biến động trung bình hiện tại',
+                atr_lag1: 'Biến động trung bình (nến trước)',
+                volume_lag0: 'Khối lượng giao dịch hiện tại',
+                volume_lag1: 'Khối lượng giao dịch (nến trước)'
+            };
+            return labels[feature] || String(feature || 'Yếu tố khác').replace(/_lag0$/, ' hiện tại').replace(/_lag1$/, ' (nến trước)').replace(/_/g, ' ');
+        }
+
+        function adaptiveValue(key, value) {
+            if (value == null || !Number.isFinite(Number(value))) return '--';
+            const numeric = Number(value);
+            if (key === 'atr_sl_mult' || key === 'atr_tp_mult') return `${number(numeric)}x biên độ giá`;
+            if (key === 'rsi_thresh') return `${number(numeric, 0)}/100`;
+            if (key === 'risk_factor') return `${number(numeric)}x mức cơ bản`;
+            return number(numeric);
+        }
+
+        function aiStateLabel(state) {
+            const labels = {
+                idle: 'Chưa cần kiểm tra',
+                ready: 'AI sẵn sàng',
+                cooldown: 'AI đang tạm nghỉ',
+                unavailable: 'Chưa kết nối AI',
+                disabled: 'Đã tắt'
+            };
+            return labels[state] || 'Đang cập nhật';
+        }
+
+        function aiMessageLabel(message, state) {
+            const source = String(message || '').toLowerCase();
+            if (source.includes('attempts exhausted') || source.includes('rate-limit cooldown')) return 'AI đang tạm nghỉ vì đã chạm giới hạn yêu cầu. Bot sẽ bỏ qua lệnh mới cần AI xác nhận trong thời gian này.';
+            if (source.includes('providers are rate-limited')) return 'AI đang tạm nghỉ vì quá nhiều yêu cầu. Bot vẫn dùng dữ liệu công khai để tham khảo tâm lý thị trường.';
+            if (source.includes('without a configured provider')) return 'Chưa có API AI, nên bot không dùng bước xác nhận bằng AI.';
+            if (source.includes('no ai approval request')) return 'Chưa có lệnh nào cần AI kiểm tra.';
+            if (source.includes('sentiment updated')) return 'AI vừa cập nhật đánh giá tâm lý thị trường.';
+            if (source.includes('chart approval updated')) return 'AI vừa cập nhật kiểm tra tín hiệu giao dịch.';
+            if (source.includes('external ai is disabled') || source.includes('disabled by local policy')) return 'Bot dùng cổng kỹ thuật, ML cục bộ và quản trị rủi ro; không gọi AI API bên ngoài.';
+            return state === 'ready' ? 'AI sẵn sàng kiểm tra khi bot có tín hiệu mới.' : 'Chưa có thông tin kiểm tra AI.';
+        }
+
+        function aiProviderState(provider) {
+            const state = String(provider.state || 'unknown').toLowerCase();
+            if (state === 'ready') return { label: 'Hoạt động', tone: 'positive' };
+            if (state === 'cooldown') return { label: 'Tạm nghỉ', tone: 'warning' };
+            if (state === 'error') return { label: 'Cần kiểm tra', tone: 'negative' };
+            if (state === 'disabled') return { label: 'Đã tắt', tone: '' };
+            return { label: 'Chưa xác minh', tone: 'warning' };
+        }
+
+        function aiProviderSummary(providers, externalAiEnabled = true) {
+            if (!externalAiEnabled) return 'Đã tắt';
+            if (!providers.length) return 'Chưa có API';
+            const ready = providers.filter(item => item.state === 'ready').length;
+            const cooldown = providers.filter(item => item.state === 'cooldown').length;
+            const errors = providers.filter(item => item.state === 'error').length;
+            if (errors) return `${errors}/${providers.length} cần kiểm tra`;
+            if (cooldown) return `${cooldown}/${providers.length} tạm nghỉ`;
+            return `${ready}/${providers.length} hoạt động`;
+        }
+
+        function predictionDirection(probability) {
+            const value = Number(probability);
+            if (!Number.isFinite(value)) return { label: 'Chưa rõ', tone: 'warning', note: 'Chưa có dự đoán.' };
+            if (value >= .6) return { label: 'Nghiêng tăng', tone: 'positive', note: `Khả năng giá tăng: ${percent(value)}` };
+            if (value <= .4) return { label: 'Nghiêng giảm', tone: 'negative', note: `Khả năng giá tăng: ${percent(value)}` };
+            return { label: 'Chưa rõ xu hướng', tone: 'warning', note: `Khả năng giá tăng: ${percent(value)}` };
+        }
+
+        function predictionConfidence(confidence) {
+            const value = Number(confidence);
+            if (!Number.isFinite(value)) return { label: 'Chưa rõ', tone: 'warning', note: 'Chưa có mức đồng thuận.' };
+            if (value >= .8) return { label: 'Cao', tone: 'positive', note: 'Các mô hình khá đồng thuận.' };
+            if (value >= .6) return { label: 'Vừa', tone: '', note: 'Các mô hình có mức đồng thuận vừa.' };
+            if (value >= .4) return { label: 'Thấp', tone: 'warning', note: 'Các mô hình chưa thật sự thống nhất.' };
+            return { label: 'Rất thấp', tone: 'warning', note: 'Các mô hình đang bất đồng.' };
+        }
+
+        function showToast(message, isError = false) {
+            const toast = document.getElementById('toast');
+            toast.textContent = message;
+            toast.classList.toggle('error', isError);
+            toast.classList.add('show');
+            window.clearTimeout(showToast.timer);
+            showToast.timer = window.setTimeout(() => toast.classList.remove('show'), 3400);
+        }
+
+        async function requestJson(url, options = {}) {
+            const response = await fetch(url, options);
+            const payload = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(payload.message || 'Không thể hoàn tất yêu cầu.');
+            return payload;
+        }
+
+        function renderStatus(status) {
+            const paper = Boolean(status.paper_trading);
+            const badge = document.getElementById('mode-badge');
+            badge.textContent = paper ? 'PAPER' : 'LIVE';
+            badge.className = `badge ${paper ? 'paper' : 'live'}`;
+            const state = document.getElementById('bot-state');
+            state.textContent = status.running ? 'ĐANG CHẠY' : 'DỪNG';
+            state.className = `badge ${status.running ? 'paper' : ''}`;
+            const button = document.getElementById('bot-toggle');
+            button.textContent = status.running ? 'Dừng bot' : 'Bật bot';
+            button.className = `bot-toggle ${status.running ? 'btn-danger' : 'btn-primary'}`;
+            document.getElementById('runtime-label').textContent = `${paper ? 'Mô phỏng' : 'Live'} · ${status.position_count || 0} vị thế cục bộ`;
+            document.getElementById('settings-mode').textContent = paper ? 'Paper trading' : 'Live trading';
+            const arbitrage = document.getElementById('btn-arbitrage');
+            arbitrage.textContent = status.arbitrage_running ? 'Dừng arbitrage' : 'Bật arbitrage';
+        }
+
+        function renderOverview(data) {
+            const summary = data.performance.summary || {};
+            const pnlElement = document.getElementById('metric-pnl');
+            pnlElement.textContent = money(summary.rolling_realized_pnl);
+            pnlElement.className = `metric-value ${classForValue(summary.rolling_realized_pnl)}`;
+            document.getElementById('metric-win-rate').textContent = percent(summary.win_rate);
+            const totalTrades = Number(summary.total_trades || 0);
+            document.getElementById('metric-sample').textContent = totalTrades ? `${totalTrades} lệnh đã chốt · ${sampleStatusLabel(summary.sample_status)}` : 'Chưa có lệnh đã chốt';
+            document.getElementById('metric-profit-factor').textContent = summary.profit_factor == null ? '--' : number(summary.profit_factor);
+            document.getElementById('metric-drawdown').textContent = percent(summary.max_drawdown);
+            document.getElementById('metric-drawdown').className = `metric-value ${Number(summary.max_drawdown) > .1 ? 'negative' : 'warning'}`;
+            document.getElementById('metric-sharpe').textContent = number(summary.sharpe_ratio);
+            document.getElementById('metric-equity').textContent = summary.equity_current ? money(summary.equity_current) : '--';
+            const equityChange = Number(summary.equity_return_pct || 0);
+            document.getElementById('metric-equity-note').textContent = summary.equity_start ? `${equityChange >= 0 ? 'Tăng' : 'Giảm'} ${percent(Math.abs(equityChange))} so với vốn ban đầu` : 'Chưa đủ mốc vốn để so sánh';
+            document.getElementById('equity-meta').textContent = `${data.performance.equity_curve.length} mốc ghi nhận`;
+            renderEquityChart(data.performance.equity_curve);
+
+            const positions = data.positions || {};
+            const positionRows = Object.entries(positions).map(([key, position]) => {
+                const [symbol, market] = key.split(/_(?=[^_]+$)/);
+                return `<tr><td>${escapeHtml(symbol)}</td><td>${escapeHtml(market)}</td><td>${escapeHtml(position.type || '--')}</td><td>${money(position.total_amount_usdt)}</td><td>${number(position.average_price, 6)}</td><td>${number(position.sl_price, 6)} / ${number(position.tp_price, 6)}</td></tr>`;
             });
-            alert('Đã lưu thành công! Bot sẽ tự động cập nhật ngay lập tức.');
-        } catch(e) {
-            alert('Lỗi lưu cài đặt');
+            document.getElementById('positions-meta').textContent = `${positionRows.length} mở`;
+            document.getElementById('positions-body').innerHTML = positionRows.length ? positionRows.join('') : '<tr><td colspan="6" class="empty">Chưa có vị thế</td></tr>';
         }
-    }
 
-    function updateUI(running) {
-        isRunning = running;
-        const statusText = document.getElementById('status-text');
-        const btn = document.getElementById('btn-toggle');
-        
-        if(running) {
-            statusText.innerText = "ĐANG CHẠY MƯỢT MÀ";
-            statusText.className = "online";
-            btn.innerText = "TẮT BOT";
-            btn.className = "btn-stop btn-toggle-fixed";
-        } else {
-            statusText.innerText = "ĐANG TẮT";
-            statusText.className = "";
-            btn.innerText = "BẬT BOT NGAY";
-            btn.className = "btn-start btn-toggle-fixed";
+        function paperReadinessState(readiness) {
+            const states = {
+                training: { label: 'ĐANG TÍCH LŨY', tone: 'warning', note: 'Bot vẫn ở Paper để tích lũy thêm bằng chứng.' },
+                needs_improvement: { label: 'CẦN CẢI THIỆN', tone: 'negative', note: 'Đã có đủ thời gian và số lệnh, nhưng một số chỉ số chưa đạt.' },
+                ready_for_manual_review: { label: 'ĐỦ ĐIỀU KIỆN XEM XÉT', tone: 'positive', note: 'Vẫn cần ông duyệt thủ công trước khi thay đổi sang tiền thật.' }
+            };
+            return states[String(readiness.status || 'training')] || states.training;
         }
-    }
 
-    async function toggleBot() {
-        const endpoint = isRunning ? '/api/stop' : '/api/start';
-        try {
-            const res = await fetch(endpoint, { method: 'POST' });
-            const data = await res.json();
-            if(data.status === 'success') {
-                updateUI(!isRunning);
+        function paperReadinessValue(item) {
+            const current = item.current;
+            const target = item.target;
+            if (item.id === 'recent_profit_factor') {
+                const profitFactor = current == null ? '--' : number(current);
+                return `${number(item.sample_count || 0, 0)}/100 lệnh · PF ${profitFactor}/${number(target)}`;
             }
-        } catch(e) {
-            alert("Lỗi kết nối Server!");
+            if (current == null) return `-- / ${target}`;
+            if (item.id === 'training_duration') return `${number(current, 1)}/${number(target, 0)} ngày`;
+            if (item.id === 'profit_factor' || item.id === 'sharpe') return `${number(current)}/${number(target)}`;
+            if (item.id === 'drawdown') return `${number(current, 2)}% / tối đa ${number(target, 2)}%`;
+            if (item.id === 'ml_accuracy') return `${number(current, 2)}%/${number(target, 2)}%`;
+            if (item.id === 'ml_freshness') return `${number(current, 1)} / tối đa ${number(target, 0)} phút`;
+            return `${number(current, 0)}/${number(target, 0)}`;
         }
-    }
 
-    async function triggerSkynet() {
-        const btn = document.getElementById('btn-skynet');
-        btn.innerText = "⏳ ĐANG TIẾN HÓA (CHỜ 1 PHÚT)...";
-        btn.disabled = true;
-        btn.style.opacity = "0.5";
-        try {
-            const res = await fetch('/api/skynet/evolve', { method: 'POST' });
-            const data = await res.json();
-            alert(data.message);
-        } catch(e) {
-            alert("Lỗi kết nối Skynet!");
-        } finally {
-            btn.innerText = "🧬 ÉP TIẾN HÓA NGAY (THỦ CÔNG)";
-            btn.disabled = false;
-            btn.style.opacity = "1";
+        function renderPaperReadiness(readiness) {
+            const state = paperReadinessState(readiness || {});
+            const summary = readiness.summary || {};
+            const total = Number(readiness.total_criteria || 0);
+            const passed = Number(readiness.passed_criteria || 0);
+            document.getElementById('readiness-state').textContent = state.label;
+            document.getElementById('readiness-progress').textContent = `${passed}/${total || '--'}`;
+            document.getElementById('readiness-progress').className = `metric-value ${state.tone}`;
+            document.getElementById('readiness-progress-note').textContent = state.note;
+            document.getElementById('readiness-trades').textContent = number(summary.paper_trades || 0, 0);
+            document.getElementById('readiness-trades').className = `metric-value ${Number(summary.paper_trades || 0) >= 300 ? 'positive' : 'warning'}`;
+            document.getElementById('readiness-trades-note').textContent = 'Mục tiêu tối thiểu: 300 lệnh đã đóng.';
+            document.getElementById('readiness-days').textContent = `${number(summary.training_days || 0, 1)} ngày`;
+            document.getElementById('readiness-days').className = `metric-value ${Number(summary.training_days || 0) >= 30 ? 'positive' : 'warning'}`;
+            document.getElementById('readiness-days-note').textContent = 'Mục tiêu tối thiểu: 30 ngày quan sát.';
+            document.getElementById('readiness-decision').textContent = readiness.all_criteria_met ? 'Xem xét' : 'Chưa đạt';
+            document.getElementById('readiness-decision').className = `metric-value ${readiness.all_criteria_met ? 'positive' : 'warning'}`;
+            document.getElementById('readiness-decision-note').textContent = readiness.all_criteria_met ? 'Cần duyệt thủ công.' : 'Vẫn giữ Paper trading.';
+
+            const criteria = Array.isArray(readiness.criteria) ? readiness.criteria : [];
+            document.getElementById('readiness-checklist').innerHTML = criteria.length ? criteria.map(item => {
+                const tone = item.passed ? 'positive' : 'warning';
+                return `<div class="data-row"><span class="label"><strong>${escapeHtml(item.label || '--')}</strong><small class="provider-note">${escapeHtml(item.detail || '')}</small></span><span class="value ${tone}">${paperReadinessValue(item)}</span></div>`;
+            }).join('') : '<div class="empty">Chưa có dữ liệu đủ để chấm mức sẵn sàng.</div>';
         }
-    }
 
-    async function approveSkynet() {
-        try {
-            const res = await fetch('/api/skynet/approve', { method: 'POST' });
-            const data = await res.json();
-            alert(data.message);
-        } catch(e) {
-            alert("Lỗi khi duyệt code Skynet!");
-        }
-    }
-
-    async function fetchData() {
-        try {
-            // Cập nhật trạng thái nút
-            const statRes = await fetch('/api/status');
-            const statData = await statRes.json();
-            updateUI(statData.running);
-
-            // Cập nhật dữ liệu
-            const dataRes = await fetch('/api/data');
-            const data = await dataRes.json();
-
-            // 1. Cập nhật Lợi nhuận hôm nay (sử dụng Local Time để khớp với Python)
-            const d = new Date();
-            const today = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-            const pnl = data.pnl[today] || 0.0;
-            const pnlElement = document.getElementById('today-pnl');
-            pnlElement.innerText = pnl.toFixed(2) + " $";
-            pnlElement.className = pnl >= 0 ? 'profit' : 'loss';
-
-            // 2. Cập nhật Bảng lệnh
-            const tbody = document.getElementById('positions-body');
-            if(Object.keys(data.positions).length === 0) {
-                tbody.innerHTML = '<tr><td colspan="5" style="text-align: center;">Chưa có lệnh nào</td></tr>';
+        function renderLearning(data) {
+            const learning = data.learning || {};
+            const policy = learning.policy || {};
+            const dqn = learning.dqn || {};
+            const dqnSteps = Number(dqn.train_step || 0);
+            const dqnMinimum = Number(dqn.min_train_steps || 0);
+            const dqnReady = Boolean(dqn.inference_ready);
+            const externalAiEnabled = Boolean(policy.external_ai_enabled);
+            const policyRows = [
+                { label: 'Lệnh mới', value: 'Kỹ thuật + ML cục bộ + quản trị rủi ro', note: 'Chỉ vào lệnh khi các lớp cùng đồng thuận.' },
+                { label: 'ML cục bộ', value: policy.local_ml_enabled === false ? 'Đang tắt' : 'Đang học', note: 'Học từ dữ liệu nến và kết quả paper trade.' },
+                { label: 'DQN cục bộ', value: dqnReady ? 'Đang tư vấn rủi ro' : 'Đang tích lũy dữ liệu', note: dqnMinimum ? `${dqnSteps}/${dqnMinimum} bước học; chỉ giảm quy mô khi cảnh báo xấu.` : 'Chỉ giảm quy mô khi cảnh báo xấu.' },
+                { label: 'AI API bên ngoài', value: externalAiEnabled ? 'Đang bật' : 'Đã tắt', note: externalAiEnabled ? 'Không dùng làm bước quyết định bắt buộc.' : 'Không gọi Groq, OpenRouter hoặc SambaNova.' },
+                { label: 'AI tự sửa code', value: policy.strategy_evolution_mode === 'manual_external_review' ? 'Chờ duyệt thủ công' : 'Đã tắt', note: 'Đề xuất cục bộ không tự thay đổi chiến lược đang chạy.' }
+            ];
+            document.getElementById('decision-policy-state').textContent = externalAiEnabled ? 'Cục bộ ưu tiên' : 'Không dùng AI ngoài';
+            document.getElementById('decision-policy').innerHTML = policyRows.map(item => `<div class="data-row"><span class="label"><strong>${escapeHtml(item.label)}</strong><small class="provider-note">${escapeHtml(item.note)}</small></span><span class="value">${escapeHtml(item.value)}</span></div>`).join('');
+            renderPaperReadiness(learning.paper_readiness || {});
+            const ml = learning.ml || {};
+            const symbols = Object.entries(ml.symbols || {});
+            const totalSymbols = symbols.length;
+            const minSamplesPerSymbol = 20;
+            const accuracies = symbols.filter(([, item]) => Number(item.samples || 0) > 0).map(([, item]) => Number(item.accuracy || 0));
+            const samples = symbols.reduce((total, [, item]) => total + Number(item.samples || 0), 0);
+            const evaluatedSymbols = symbols.filter(([, item]) => Number(item.samples || 0) >= minSamplesPerSymbol);
+            const performingSymbols = evaluatedSymbols.filter(([, item]) => item.reliable);
+            const averageAccuracy = accuracies.length ? accuracies.reduce((total, value) => total + value, 0) / accuracies.length : null;
+            const hasEnoughCoverage = evaluatedSymbols.length > 0;
+            let learningSummary = 'Bot chưa có dữ liệu học để đánh giá.';
+            if (!ml.model_trained) {
+                learningSummary = 'Bot chưa có mô hình dự đoán. Hệ thống sẽ tiếp tục tích lũy dữ liệu giá trước khi tự đánh giá.';
+            } else if (!totalSymbols || !samples) {
+                learningSummary = 'Bot đã tạo mô hình dự đoán, nhưng chưa có kết quả kiểm tra thực tế để đánh giá chất lượng.';
+            } else if (!hasEnoughCoverage) {
+                learningSummary = `Bot đã học, nhưng mới có ${number(samples, 0)} lần kiểm tra rải trên ${totalSymbols} coin. Các tỷ lệ hiện chỉ nên xem là tham khảo.`;
             } else {
-                tbody.innerHTML = '';
-                for(const [key, pos] of Object.entries(data.positions)) {
-                    // FIX BUG-09: dùng rsplit từ phải để tránh split sai nếu symbol có ký tự '_'
-                    const lastUnderscore = key.lastIndexOf('_');
-                    const symbol = escapeHtml(lastUnderscore >= 0 ? key.substring(0, lastUnderscore) : key);
-                    const market = escapeHtml(lastUnderscore >= 0 ? key.substring(lastUnderscore + 1) : 'UNKNOWN');
-                    const posType = escapeHtml(pos.type || 'LONG');
+                learningSummary = `Bot đã có ${evaluatedSymbols.length}/${totalSymbols} coin đủ ít nhất ${minSamplesPerSymbol} lần kiểm tra. Kết quả vẫn là tham khảo, không bảo đảm lợi nhuận.`;
+            }
+            document.getElementById('learning-summary').textContent = learningSummary;
 
-                    tbody.innerHTML += `
-                        <tr>
-                            <td><strong>${symbol}</strong></td>
-                            <td><span style="background:#eee; padding:3px 6px; border-radius:4px; font-size:12px;">${market}</span></td>
-                            <td class="${pos.type === 'LONG' ? 'profit' : 'loss'}">${posType}</td>
-                            <td>${pos.total_amount_usdt.toFixed(2)} $</td>
-                            <td>${pos.average_price < 0.01 ? pos.average_price.toFixed(8) : pos.average_price.toFixed(4)} $</td>
-                        </tr>
-                    `;
-                }
-            }
-            
-            // 3. Cập nhật Log (tất cả dòng lấy được từ API)
-            const logList = document.getElementById('log-list');
-            const recentLogs = data.logs.reverse();
-            if (recentLogs.length > 0) {
-                logList.innerHTML = recentLogs.map(log => `<li>${escapeHtml(log)}</li>`).join('');
-            }
-            
-            // 4. Cập nhật Performance Metrics
-            if (data.performance) {
-                const winRateEl = document.getElementById('win-rate');
-                const totalTradesEl = document.getElementById('total-trades');
-                if (winRateEl) winRateEl.innerText = (data.performance.win_rate * 100).toFixed(1) + '%';
-                if (totalTradesEl) totalTradesEl.innerText = data.performance.total_trades + ' lệnh';
-            }
+            document.getElementById('ml-model').textContent = ml.model_trained ? 'Đã học' : 'Chưa học';
+            document.getElementById('ml-model').className = `metric-value ${ml.model_trained ? 'positive' : 'warning'}`;
+            document.getElementById('ml-model-note').textContent = ml.model_trained ? 'Đang tích lũy dữ liệu kiểm tra.' : 'Chờ dữ liệu để tạo mô hình.';
+            document.getElementById('ml-accuracy').textContent = averageAccuracy == null ? '--' : percent(averageAccuracy);
+            document.getElementById('ml-accuracy').className = `metric-value ${averageAccuracy == null || !hasEnoughCoverage ? 'warning' : averageAccuracy >= .52 ? 'positive' : 'negative'}`;
+            document.getElementById('ml-accuracy-note').textContent = averageAccuracy == null ? 'Chưa có dữ liệu để so sánh.' : hasEnoughCoverage ? 'Kết quả kiểm tra gần đây, không bảo đảm lợi nhuận.' : `Chưa có coin nào đủ ${minSamplesPerSymbol} mẫu riêng.`;
+            document.getElementById('ml-samples').textContent = number(samples, 0);
+            document.getElementById('ml-samples').className = `metric-value ${samples && !hasEnoughCoverage ? 'warning' : ''}`;
+            document.getElementById('ml-samples-note').textContent = totalSymbols ? `Tổng trên ${totalSymbols} coin đang theo dõi.` : 'Chưa theo dõi coin nào.';
+            document.getElementById('ml-reliable').textContent = `${evaluatedSymbols.length}/${totalSymbols || 0}`;
+            document.getElementById('ml-reliable').className = `metric-value ${evaluatedSymbols.length ? 'positive' : 'warning'}`;
+            document.getElementById('ml-reliable-note').textContent = `Cần ít nhất ${minSamplesPerSymbol} mẫu cho mỗi coin.`;
+            document.getElementById('ml-updated').textContent = ml.updated_at ? `Cập nhật ${timeLabel(ml.updated_at)}` : 'Chưa có dữ liệu';
 
-        } catch(e) {
-            console.error("Lỗi:", e);
+            const features = ml.top_features || [];
+            const maxImportance = Math.max(...features.map(item => Number(item.importance || 0)), 1);
+            document.getElementById('feature-meta').textContent = features.length ? `${features.length} yếu tố nổi bật` : 'Chưa có dữ liệu';
+            document.getElementById('feature-list').innerHTML = features.length ? features.map(item => {
+                const label = learningFeatureLabel(item.name);
+                return `<div class="feature"><span class="feature-name" title="${escapeHtml(label)}">${escapeHtml(label)}</span><span class="meter"><span style="width:${Math.max(2, Number(item.importance || 0) / maxImportance * 100)}%"></span></span><span class="feature-value">${number(item.importance)}%</span></div>`;
+            }).join('') : '<div class="empty">Chưa có dữ liệu để biết bot ưu tiên yếu tố nào.</div>';
+
+            const params = learning.adaptive_params || {};
+            const latestTune = (learning.adaptive_history || []).slice(-1)[0] || {};
+            document.getElementById('adaptive-regime').textContent = learningRegimeLabel(latestTune.regime);
+            const paramDefinitions = {
+                atr_sl_mult: { label: 'Khoảng dừng lỗ', help: 'Khoảng cách từ điểm vào lệnh đến nơi bot cắt lỗ. Giá càng biến động mạnh, khoảng này càng rộng.' },
+                atr_tp_mult: { label: 'Khoảng chốt lời', help: 'Khoảng cách từ điểm vào lệnh đến mục tiêu chốt lời. Giá càng biến động mạnh, mục tiêu này càng xa.' },
+                rsi_thresh: { label: 'Bộ lọc giá quá nóng/lạnh', help: 'Bộ lọc nhắc bot thận trọng khi giá đã tăng hoặc giảm quá mạnh.' },
+                risk_factor: { label: 'Quy mô lệnh so với mức cơ bản', help: 'Hệ số nhân của số tiền mỗi lệnh. 1.00x là mức cơ bản; thấp hơn là thận trọng hơn.' }
+            };
+            document.getElementById('adaptive-params').innerHTML = Object.entries(paramDefinitions).map(([key, detail]) => `<div class="data-row"><span class="label">${detail.label} <span class="metric-help" tabindex="0" role="img" aria-label="${detail.help}" data-tooltip="${detail.help}">i</span></span><span class="value">${adaptiveValue(key, params[key])}</span></div>`).join('');
+
+            const aiProviderStatus = learning.ai_providers || {};
+            const providers = Array.isArray(aiProviderStatus.providers) ? aiProviderStatus.providers : [];
+            const providerCallsEnabled = Boolean(aiProviderStatus.external_ai_enabled);
+            const ai = learning.ai || {};
+            const aiState = providerCallsEnabled ? String(ai.state || 'idle').toLowerCase() : 'disabled';
+            document.getElementById('ai-state').textContent = aiStateLabel(aiState);
+            document.getElementById('ai-details').innerHTML = providerCallsEnabled
+                ? `<div class="data-row message-row"><span class="label">Tình trạng</span><span class="value">${escapeHtml(aiMessageLabel(ai.message, aiState))}</span></div><div class="data-row"><span class="label">Lần AI chạm giới hạn</span><span class="value">${number(ai.rate_limit_events || 0, 0)}</span></div><div class="data-row"><span class="label">Thử lại từ</span><span class="value">${ai.cooldown_until ? timeLabel(ai.cooldown_until) : 'Chưa cần'}</span></div>`
+                : '<div class="data-row message-row"><span class="label">Tình trạng</span><span class="value">Bot dùng cổng kỹ thuật, ML cục bộ và quản trị rủi ro; không gọi AI API bên ngoài.</span></div>';
+            document.getElementById('ai-providers-summary').textContent = aiProviderSummary(providers, providerCallsEnabled);
+            document.getElementById('ai-providers').innerHTML = providerCallsEnabled && providers.length ? providers.map(provider => {
+                const state = aiProviderState(provider);
+                const lastEvent = Number(provider.last_success_at || 0) >= Number(provider.last_failure_at || 0) ? provider.last_success_at : provider.last_failure_at;
+                let note = provider.message || 'Chưa có thông tin kết nối.';
+                if (provider.cooldown_until && Number(provider.cooldown_until) > Date.now() / 1000) note += ` Thử lại từ ${timeLabel(provider.cooldown_until)}.`;
+                else if (lastEvent) note += ` Cập nhật ${timeLabel(lastEvent)}.`;
+                return `<div class="data-row"><span class="label"><strong>${escapeHtml(provider.name || 'AI provider')} ${escapeHtml(provider.key_hint || '***')}</strong><small class="provider-note">${escapeHtml(note)}</small></span><span class="value ${state.tone}">${state.label}</span></div>`;
+            }).join('') : '<div class="empty">Đã tắt toàn bộ AI API bên ngoài.</div>';
+
+            const history = learning.adaptive_history || [];
+            document.getElementById('adaptive-history').innerHTML = history.length ? history.slice().reverse().map(item => {
+                const p = item.params || {}; const perf = item.performance || {};
+                return `<tr><td>${timeLabel(item.timestamp)}</td><td>${learningRegimeLabel(item.regime)}</td><td>${adaptiveValue('atr_sl_mult', p.atr_sl_mult)}</td><td>${adaptiveValue('atr_tp_mult', p.atr_tp_mult)}</td><td>${adaptiveValue('rsi_thresh', p.rsi_thresh)}</td><td>${adaptiveValue('risk_factor', p.risk_factor)}</td><td>${percent(perf.win_rate)}</td><td>${number(perf.total_trades, 0)}</td></tr>`;
+            }).join('') : '<tr><td colspan="8" class="empty">Bot chưa có lịch sử tự điều chỉnh.</td></tr>';
+
+            const predictions = Object.entries(ml.latest_predictions || {});
+            document.getElementById('predictions-body').innerHTML = predictions.length ? predictions.sort(([a], [b]) => a.localeCompare(b)).map(([symbol, item]) => {
+                const tracker = (ml.symbols || {})[symbol] || {};
+                const predictionSamples = Number(tracker.samples || 0);
+                const predictionReady = predictionSamples >= minSamplesPerSymbol && item.reliable;
+                const direction = predictionDirection(item.prob);
+                const confidence = predictionConfidence(item.confidence);
+                const validationLabel = predictionSamples < minSamplesPerSymbol ? `${predictionSamples}/${minSamplesPerSymbol} mẫu` : `${predictionSamples} mẫu`;
+                const validationNote = predictionSamples < minSamplesPerSymbol ? 'Chưa đủ để kết luận.' : `Độ đúng gần đây: ${percent(item.accuracy)}.`;
+                const validationClass = predictionSamples < minSamplesPerSymbol ? 'warning' : item.reliable ? 'positive' : 'negative';
+                const decisionLabel = predictionSamples < minSamplesPerSymbol ? 'Đang tích lũy dữ liệu' : predictionReady ? 'Có thể tham khảo' : 'Cần thận trọng';
+                const decisionNote = predictionSamples < minSamplesPerSymbol ? 'Chưa dùng để đánh giá chất lượng.' : predictionReady ? 'Đủ mẫu, nhưng không phải lệnh mua/bán.' : 'Đủ mẫu nhưng kết quả đang chưa tốt.';
+                const decisionClass = predictionSamples < minSamplesPerSymbol ? 'warning' : predictionReady ? 'positive' : 'negative';
+                return `<tr><td>${escapeHtml(symbol)}</td><td><div class="table-primary ${direction.tone}">${direction.label}</div><div class="table-note">${direction.note}</div></td><td><div class="table-primary ${confidence.tone}">${confidence.label}</div><div class="table-note">${confidence.note}</div></td><td><div class="table-primary ${validationClass}">${validationLabel}</div><div class="table-note">${validationNote}</div></td><td><div class="table-primary ${decisionClass}">${decisionLabel}</div><div class="table-note">${decisionNote}</div></td><td>${timeLabel(item.updated_at)}</td></tr>`;
+            }).join('') : '<tr><td colspan="6" class="empty">Chưa có dự đoán được lưu.</td></tr>';
         }
-    }
 
-    // Khởi tạo
-    loadSettings();
-    setInterval(fetchData, 3000);
-    fetchData();
-</script>
+        function renderActivity(data) {
+            const trades = data.performance.recent_trades || [];
+            document.getElementById('ledger-body').innerHTML = trades.length ? trades.slice().reverse().map(trade => `<tr><td>${timeLabel(trade.timestamp)}</td><td>${escapeHtml(trade.symbol)}</td><td>${escapeHtml(trade.type)}</td><td>${escapeHtml(trade.event || 'close')}</td><td>${escapeHtml(trade.mode || 'paper')}</td><td class="${classForValue(trade.profit_usdt)}">${money(trade.profit_usdt)}</td><td class="${classForValue(trade.profit_pct)}">${percent(trade.profit_pct, 2)}</td></tr>`).join('') : '<tr><td colspan="7" class="empty">Chưa có kết quả paper trading</td></tr>';
+            const logs = data.logs || [];
+            document.getElementById('log-count').textContent = `${logs.length} dòng`;
+            document.getElementById('log-list').innerHTML = logs.length ? logs.slice().reverse().map(line => `<li>${escapeHtml(line)}</li>`).join('') : '<li>Chưa có log</li>';
+        }
 
+        function renderEquityChart(points) {
+            const canvas = document.getElementById('equity-chart');
+            const rect = canvas.getBoundingClientRect();
+            const dpr = window.devicePixelRatio || 1;
+            canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+            canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+            const context = canvas.getContext('2d');
+            context.scale(dpr, dpr);
+            const width = rect.width; const height = rect.height; const padding = 18;
+            context.clearRect(0, 0, width, height);
+            context.strokeStyle = '#e1e7e1'; context.lineWidth = 1;
+            for (let row = 0; row < 4; row += 1) { const y = padding + row * (height - padding * 2) / 3; context.beginPath(); context.moveTo(padding, y); context.lineTo(width - padding, y); context.stroke(); }
+            const values = points.map(point => Number(point.equity)).filter(Number.isFinite);
+            if (!values.length) { context.fillStyle = '#66736b'; context.font = '12px system-ui'; context.textAlign = 'center'; context.fillText('Chưa có mốc vốn để vẽ biểu đồ', width / 2, height / 2); return; }
+            const min = Math.min(...values); const max = Math.max(...values); const span = Math.max(max - min, Math.max(Math.abs(max) * .01, 1));
+            context.strokeStyle = '#18734d'; context.lineWidth = 2; context.beginPath();
+            values.forEach((value, index) => { const x = padding + index * (width - padding * 2) / Math.max(values.length - 1, 1); const y = height - padding - (value - min) / span * (height - padding * 2); if (index === 0) context.moveTo(x, y); else context.lineTo(x, y); });
+            context.stroke();
+            context.fillStyle = '#66736b'; context.font = '11px system-ui'; context.textAlign = 'left'; context.fillText(money(max), padding, 14); context.textAlign = 'right'; context.fillText(money(min), width - padding, height - 6);
+        }
+
+        async function refreshDashboard() {
+            if (refreshBusy) return;
+            refreshBusy = true;
+            try {
+                const [status, data, settings] = await Promise.all([requestJson('/api/status'), requestJson('/api/data'), requestJson('/api/settings')]);
+                dashboardState = { status, data, settings };
+                renderStatus(status); renderOverview(data); renderLearning(data); renderActivity(data); renderSettings(settings);
+            } catch (error) {
+                showToast(error.message || 'Không thể tải dashboard.', true);
+            } finally { refreshBusy = false; }
+        }
+
+        let lastFuturesLeverage = 10;
+
+        function renderLeverageList(settings, requestedLeverage) {
+            const list = document.getElementById('leverage-list');
+            const meta = document.getElementById('leverage-list-meta');
+            const caps = settings.futures_leverage_caps || {};
+            const details = settings.futures_leverage_details || {};
+            const entries = Object.entries(caps);
+            const maxLeverage = Math.max(1, Number(settings.max_leverage) || 125);
+            const requested = Math.max(1, Math.min(maxLeverage, Number(requestedLeverage) || 1));
+
+            if (!entries.length) {
+                meta.textContent = 'Chưa có dữ liệu';
+                list.innerHTML = '<div class="empty">Chưa tải được giới hạn đòn bẩy theo coin.</div>';
+                return;
+            }
+
+            const verifiedCount = entries.filter(([symbol]) => Boolean((details[symbol] || {}).verified)).length;
+            meta.textContent = verifiedCount
+                ? `${entries.length} coin · ${verifiedCount} đã xác minh`
+                : `${entries.length} coin · chưa xác minh`;
+            list.innerHTML = entries.map(([symbol, rawCap]) => {
+                const detail = details[symbol] || {};
+                const cap = Math.max(1, Math.min(maxLeverage, Number(detail.max_leverage ?? rawCap) || 1));
+                const effective = Math.min(requested, cap);
+                const verified = Boolean(detail.verified);
+                const maxNotional = Number(detail.max_notional);
+                const note = verified
+                    ? (Number.isFinite(maxNotional) && maxNotional > 0
+                        ? `Binance trần ${cap}x · tối đa ${money(maxNotional)}`
+                        : `Binance trần ${cap}x`)
+                    : `Cần API Binance để xác minh`;
+                return `<div class="leverage-item"><span class="leverage-symbol">${escapeHtml(symbol)}</span><span class="leverage-value"><strong>${effective}x</strong><small>${escapeHtml(note)}</small></span></div>`;
+            }).join('');
+        }
+
+        function syncLeverageControl() {
+            const spotSelected = document.getElementById('chk-spot').checked;
+            const field = document.getElementById('leverage-field');
+            const slider = document.getElementById('slider-leverage');
+            const display = document.getElementById('lev-val');
+            const maxLeverage = Math.max(1, Number(slider.max) || 125);
+
+            if (spotSelected) {
+                if (!slider.disabled) lastFuturesLeverage = Math.max(1, Math.min(maxLeverage, Number(slider.value) || 1));
+                slider.value = 1;
+                slider.disabled = true;
+                field.hidden = true;
+                return;
+            }
+
+            const wasDisabled = slider.disabled;
+            slider.disabled = false;
+            field.hidden = false;
+            const leverage = Math.max(1, Math.min(maxLeverage, Number(slider.value) || 1));
+            slider.value = wasDisabled ? lastFuturesLeverage : leverage;
+            display.textContent = `${slider.value}x`;
+            renderLeverageList(dashboardState.settings || {}, Number(slider.value));
+        }
+
+        function renderSettings(settings) {
+            document.getElementById('chk-spot').checked = Boolean(settings.trade_spot);
+            document.getElementById('chk-futures').checked = Boolean(settings.trade_futures);
+            const maxLeverage = Math.max(1, Number(settings.max_leverage) || 125);
+            const slider = document.getElementById('slider-leverage');
+            slider.max = maxLeverage;
+            const leverage = Math.max(1, Math.min(maxLeverage, Number(settings.leverage) || 10));
+            if (settings.trade_futures) lastFuturesLeverage = leverage;
+            slider.value = leverage;
+            document.getElementById('lev-val').textContent = `${leverage}x`;
+            syncLeverageControl();
+        }
+
+        async function toggleBot() {
+            const running = Boolean(dashboardState.status && dashboardState.status.running);
+            const button = document.getElementById('bot-toggle'); button.disabled = true;
+            try { showToast((await requestJson(running ? '/api/stop' : '/api/start', { method: 'POST' })).message); await refreshDashboard(); }
+            catch (error) { showToast(error.message, true); }
+            finally { button.disabled = false; }
+        }
+
+        async function toggleArbitrage() {
+            const running = Boolean(dashboardState.status && dashboardState.status.arbitrage_running);
+            const button = document.getElementById('btn-arbitrage'); button.disabled = true;
+            try { showToast((await requestJson(running ? '/api/arbitrage/stop' : '/api/arbitrage/start', { method: 'POST' })).message); await refreshDashboard(); }
+            catch (error) { showToast(error.message, true); }
+            finally { button.disabled = false; }
+        }
+
+        async function saveSettings() {
+            const payload = { trade_spot: document.getElementById('chk-spot').checked, trade_futures: document.getElementById('chk-futures').checked, leverage: Number(document.getElementById('slider-leverage').value) };
+            try { showToast((await requestJson('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })).message); await refreshDashboard(); }
+            catch (error) { showToast(error.message, true); }
+        }
+
+        async function triggerSkynet() {
+            const button = document.getElementById('btn-skynet'); button.disabled = true;
+            try { showToast((await requestJson('/api/skynet/evolve', { method: 'POST' })).message); }
+            catch (error) { showToast(error.message, true); }
+            finally { button.disabled = false; }
+        }
+
+        async function approveSkynet() {
+            const button = document.getElementById('btn-skynet-approve'); button.disabled = true;
+            try { showToast((await requestJson('/api/skynet/approve', { method: 'POST' })).message); }
+            catch (error) { showToast(error.message, true); }
+            finally { button.disabled = false; }
+        }
+
+        document.querySelectorAll('.tab').forEach(tab => tab.addEventListener('click', () => {
+            activeTab = tab.dataset.tab;
+            document.querySelectorAll('.tab').forEach(item => item.classList.toggle('active', item === tab));
+            document.querySelectorAll('.panel').forEach(panel => panel.classList.toggle('active', panel.id === `panel-${activeTab}`));
+            if (activeTab === 'overview' && dashboardState.data) renderEquityChart(dashboardState.data.performance.equity_curve);
+        }));
+        document.getElementById('slider-leverage').addEventListener('input', event => { document.getElementById('lev-val').textContent = `${event.target.value}x`; renderLeverageList(dashboardState.settings || {}, Number(event.target.value)); });
+        document.querySelectorAll('input[name="market"]').forEach(input => input.addEventListener('change', syncLeverageControl));
+        window.addEventListener('resize', () => { if (dashboardState.data && activeTab === 'overview') renderEquityChart(dashboardState.data.performance.equity_curve); });
+        refreshDashboard();
+        window.setInterval(refreshDashboard, 5000);
+    </script>
 </body>
 </html>

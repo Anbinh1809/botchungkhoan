@@ -1,6 +1,7 @@
 import requests
 import time
 import logging
+import threading
 
 _last_whale_check = 0
 _whale_status = "NORMAL"
@@ -8,6 +9,7 @@ WHALE_CHECK_INTERVAL = 300  # 5 phút
 
 # Cache cho kết quả on-chain
 _whale_cache = {}
+_whale_lock = threading.Lock()
 
 def get_btc_large_transactions():
     """
@@ -112,6 +114,12 @@ def get_eth_large_transactions():
 _network_activity = "NORMAL_ACTIVITY"
 
 def get_whale_movements():
+    """Serialize the expensive cache refresh so parallel symbols do not stampede APIs."""
+    with _whale_lock:
+        return _get_whale_movements_locked()
+
+
+def _get_whale_movements_locked():
     """
     Quét mạng lưới On-chain (Blockchain) để tìm dấu hiệu xả hàng hoặc gom hàng của Cá mập (Whales).
     Sử dụng Blockchain.info API (miễn phí) cho BTC và theo dõi phí mạng lưới qua Mempool.

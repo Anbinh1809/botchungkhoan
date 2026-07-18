@@ -5,6 +5,7 @@ ta
 requests
 scikit-learn
 groq
+openai
 
 flask
 flask-cors

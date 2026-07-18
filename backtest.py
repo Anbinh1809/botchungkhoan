@@ -1,8 +1,24 @@
 import pandas as pd
+import math
 from ta.trend import MACD
 from ta.momentum import RSIIndicator
 from ta.volatility import AverageTrueRange
 import logging
+
+
+ROUND_TRIP_FEE_PCT = 0.004  # Spot fee model: 0.2% at entry + 0.2% at exit.
+
+
+def _net_trade_return(entry_price, exit_price, position_type):
+    try:
+        entry_price = float(entry_price)
+        exit_price = float(exit_price)
+    except (TypeError, ValueError):
+        return 0.0
+    if not all(math.isfinite(value) and value > 0 for value in (entry_price, exit_price)):
+        return 0.0
+    direction = 1.0 if position_type == 'LONG' else -1.0
+    return direction * (exit_price - entry_price) / entry_price - ROUND_TRIP_FEE_PCT
 
 def run_auto_optimization(exchange, symbol, timeframe='5m', limit=1000):
     """
@@ -14,6 +30,11 @@ def run_auto_optimization(exchange, symbol, timeframe='5m', limit=1000):
     try:
         bars = exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
         df = pd.DataFrame(bars, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+        # The final OHLCV item is still forming. It must not decide an optimizer's
+        # parameters or be treated as an executable historical candle.
+        df = df.iloc[:-1].copy()
+        if len(df) < 37:
+            return {'ATR_MULTIPLIER': 1.5, 'RSI_THRESH': 70}
         
         atr_multipliers = [1.0, 1.2, 1.5, 1.8, 2.0]
         rsi_thresholds = [65, 70, 75, 80]
@@ -48,12 +69,16 @@ def run_auto_optimization(exchange, symbol, timeframe='5m', limit=1000):
                         macd_cross_down = prev['MACD_line'] >= prev['MACD_signal'] and curr['MACD_line'] < curr['MACD_signal']
                         
                         if macd_cross_up and curr['RSI'] < rsi_thresh:
+                            if not math.isfinite(float(curr['ATR'])) or curr['ATR'] <= 0:
+                                continue
                             in_position = True
                             position_type = 'LONG'
                             entry_price = next_candle['open'] # Realistic entry at next open
                             sl_price = entry_price - (atr_mult * curr['ATR'])
                             tp_price = entry_price + ((atr_mult * 2.0) * curr['ATR']) 
                         elif macd_cross_down and curr['RSI'] > (100 - rsi_thresh):
+                            if not math.isfinite(float(curr['ATR'])) or curr['ATR'] <= 0:
+                                continue
                             in_position = True
                             position_type = 'SHORT'
                             entry_price = next_candle['open']
@@ -62,18 +87,21 @@ def run_auto_optimization(exchange, symbol, timeframe='5m', limit=1000):
                     else:
                         if position_type == 'LONG':
                             if next_candle['low'] <= sl_price:
-                                profit_pct -= (entry_price - sl_price) / entry_price
+                                profit_pct += _net_trade_return(entry_price, sl_price, position_type)
                                 in_position = False
                             elif next_candle['high'] >= tp_price:
-                                profit_pct += (tp_price - entry_price) / entry_price
+                                profit_pct += _net_trade_return(entry_price, tp_price, position_type)
                                 in_position = False
                         elif position_type == 'SHORT':
                             if next_candle['high'] >= sl_price:
-                                profit_pct -= (sl_price - entry_price) / entry_price
+                                profit_pct += _net_trade_return(entry_price, sl_price, position_type)
                                 in_position = False
                             elif next_candle['low'] <= tp_price:
-                                profit_pct += (entry_price - tp_price) / entry_price
+                                profit_pct += _net_trade_return(entry_price, tp_price, position_type)
                                 in_position = False
+
+                if in_position:
+                    profit_pct += _net_trade_return(entry_price, df_sim.iloc[-1]['close'], position_type)
                 
                 if profit_pct > best_profit:
                     best_profit = profit_pct

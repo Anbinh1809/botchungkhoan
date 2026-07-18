@@ -5,12 +5,29 @@ import shutil
 import time
 import importlib
 import logging
-from config import GROQ_API_KEYS, get_next_groq_client, get_groq_keys_count
+from config import (
+    EXTERNAL_AI_ENABLED,
+    SKYNET_EVOLUTION_ENABLED,
+    GROQ_API_KEYS,
+    get_groq_keys_count,
+    get_next_groq_client,
+    record_ai_provider_failure,
+    record_ai_provider_success,
+    set_groq_client_cooldown,
+)
 import pandas as pd
 import ccxt
 
 
 BACKUP_DIR = 'strategy_backups'
+REQUIRED_STRATEGY_FUNCTIONS = {
+    'check_macro_trend',
+    'calculate_vwap',
+    'detect_volume_spike',
+    'compute_indicators',
+    'check_buy_sell_signals',
+    'check_whale_walls',
+}
 
 
 def evaluate_strategy_module(
@@ -115,14 +132,37 @@ def validate_python_code(code_string):
     class SecurityVisitor(ast.NodeVisitor):
         def __init__(self):
             self.errors = []
-            self.blocked_funcs = {'eval', 'exec', 'open', '__import__', 'globals', 'locals', 'getattr', 'setattr', 'delattr', 'hasattr'}
-            
-        def visit_Import(self, node):
-            self.errors.append("Bảo mật: Không được phép import module mới.")
+            self.blocked_funcs = {
+                'eval', 'exec', 'open', '__import__', 'globals', 'locals', 'getattr',
+                'setattr', 'delattr', 'hasattr', 'input', 'breakpoint', 'compile',
+                'help', 'dir', 'vars', 'FileHandler', 'basicConfig', 'load', 'save',
+                'savez', 'savez_compressed', 'load_library',
+            }
+            self.blocked_attributes = {
+                'FileHandler', 'basicConfig', 'load', 'save', 'savez',
+                'savez_compressed', 'load_library', 'ctypeslib',
+            }
+            self.allowed_import_roots = {'numpy', 'ta', 'logging'}
+
+        def visit_Module(self, node):
+            for child in node.body:
+                if isinstance(child, (ast.Import, ast.ImportFrom, ast.FunctionDef)):
+                    continue
+                if isinstance(child, ast.Expr) and isinstance(child.value, ast.Constant) and isinstance(child.value.value, str):
+                    continue
+                self.errors.append("Security: executable code is only allowed inside strategy functions.")
             self.generic_visit(node)
-            
+
+        def visit_Import(self, node):
+            for alias in node.names:
+                if alias.name.split('.')[0] not in self.allowed_import_roots:
+                    self.errors.append(f"Security: import '{alias.name}' is not allowed.")
+            self.generic_visit(node)
+
         def visit_ImportFrom(self, node):
-            self.errors.append("Bảo mật: Không được phép from ... import.")
+            root = (node.module or '').split('.')[0]
+            if root not in self.allowed_import_roots:
+                self.errors.append(f"Security: import from '{node.module}' is not allowed.")
             self.generic_visit(node)
             
         def visit_Call(self, node):
@@ -131,7 +171,7 @@ def validate_python_code(code_string):
             self.generic_visit(node)
             
         def visit_Attribute(self, node):
-            if node.attr.startswith('__'):
+            if node.attr.startswith('__') or node.attr in self.blocked_attributes:
                 self.errors.append(f"Bảo mật: Truy cập thuộc tính hệ thống '{node.attr}'.")
             self.generic_visit(node)
 
@@ -144,9 +184,46 @@ def validate_python_code(code_string):
     return True, "Syntax OK"
 
 
+def validate_strategy_code(code_string):
+    """Validate the security policy and the strategy module contract before approval."""
+    is_valid, reason = validate_python_code(code_string)
+    if not is_valid:
+        return is_valid, reason
+
+    tree = ast.parse(code_string)
+    top_level_functions = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    missing = sorted(REQUIRED_STRATEGY_FUNCTIONS - top_level_functions)
+    if missing:
+        return False, f"Strategy is missing required functions: {', '.join(missing)}"
+
+    function_nodes = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    required_args = {
+        'check_macro_trend': {'df'},
+        'calculate_vwap': {'df'},
+        'detect_volume_spike': {'df'},
+        'compute_indicators': {'df'},
+        'check_buy_sell_signals': {'df', 'rsi_thresh', 'compute_inds'},
+        'check_whale_walls': {'exchange', 'symbol'},
+    }
+    for function_name, expected_args in required_args.items():
+        node = function_nodes[function_name]
+        args = {arg.arg for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+        if not expected_args.issubset(args) and node.args.vararg is None and node.args.kwarg is None:
+            missing_args = ', '.join(sorted(expected_args - args))
+            return False, f"Strategy function {function_name} is missing arguments: {missing_args}"
+
+    return True, "Strategy contract OK"
+
+
 def run_skynet_evolution():
     logging.info(
         "🤖 TỈNH GIẤC SKYNET: Đang tiến hành phân tích và viết lại mã nguồn...")
+
+    if not SKYNET_EVOLUTION_ENABLED or not EXTERNAL_AI_ENABLED:
+        return {
+            "status": "disabled",
+            "message": "AI tự sửa code đã tắt theo chính sách học cục bộ.",
+        }
 
     if not GROQ_API_KEYS:
         return {"status": "error", "message": "Thiếu GROQ_API_KEYS trong config."}
@@ -205,17 +282,18 @@ def run_skynet_evolution():
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.2
                 )
+                record_ai_provider_success(client)
                 break # Thành công thì thoát vòng lặp
             except Exception as e:
                 api_err = e
                 error_str = str(e)
                 if "429" in error_str or "Rate limit" in error_str:
                     logging.warning(f"⚠️ Groq Key bị Rate Limit (429) khi Skynet tiến hóa. Đổi Key... (Lần {attempt+1}/{max_retries})")
-                    from config import set_groq_client_cooldown
                     set_groq_client_cooldown(client, 60)
                     import time
                     time.sleep(1) # Backoff
                 else:
+                    record_ai_provider_failure(client, e)
                     logging.error(f"Lỗi gọi Groq API (Skynet): {e}")
                     break
         
@@ -233,22 +311,11 @@ def run_skynet_evolution():
                 "message": "Groq không trả về mã Python hợp lệ."}
 
         # SAFETY CHECK 1: Kiểm tra syntax trước khi deploy
-        is_valid, syntax_msg = validate_python_code(new_code)
+        is_valid, syntax_msg = validate_strategy_code(new_code)
         if not is_valid:
             logging.error(f"❌ Code AI viết bị lỗi syntax: {syntax_msg}")
             return {"status": "error",
                     "message": f"Code AI bị lỗi syntax: {syntax_msg}"}
-
-        # SAFETY CHECK 2: Kiểm tra code có chứa hàm bắt buộc không
-        required_functions = [
-            'check_buy_sell_signals',
-            'check_macro_trend',
-            'check_whale_walls']
-        for func_name in required_functions:
-            if f"def {func_name}" not in new_code:
-                logging.error(f"❌ Code AI thiếu hàm bắt buộc: {func_name}")
-                return {
-                    "status": "error", "message": f"Code AI thiếu hàm: {func_name}. Hủy bỏ đột biến."}
 
         # Lưu vào vùng cách ly (Sandbox)
         with open('temp_strategy.py', 'w', encoding='utf-8') as f:
@@ -320,10 +387,14 @@ def run_skynet_evolution():
         msg = f"Lỗi trong quá trình tiến hóa: {e}"
         logging.error(msg)
 
-        # SAFETY: Nếu lỗi, khôi phục backup
-        if backup_path and os.path.exists(backup_path):
-            logging.info(f"🔄 Khôi phục backup: {backup_path}")
-            shutil.copy(backup_path, 'strategy.py')
+        # Evolution only writes the candidate sandbox file. Never overwrite the
+        # active strategy on an evaluation failure; it may have been edited by
+        # the user while this background task was running.
+        if os.path.exists('temp_strategy.py'):
+            try:
+                os.remove('temp_strategy.py')
+            except OSError as cleanup_err:
+                logging.warning(f"Could not clean candidate strategy: {cleanup_err}")
 
         return {"status": "error", "message": msg}
 

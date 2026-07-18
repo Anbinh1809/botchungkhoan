@@ -1,23 +1,37 @@
 import pandas as pd
 import random
 import logging
+import math
 from ta.trend import MACD
 from ta.momentum import RSIIndicator
 from ta.volatility import AverageTrueRange
+
+ROUND_TRIP_FEE_PCT = 0.004
+
+
+def _net_trade_return(entry_price, exit_price):
+    try:
+        entry_price = float(entry_price)
+        exit_price = float(exit_price)
+    except (TypeError, ValueError):
+        return 0.0
+    if not all(math.isfinite(value) and value > 0 for value in (entry_price, exit_price)):
+        return 0.0
+    return (exit_price - entry_price) / entry_price - ROUND_TRIP_FEE_PCT
+
 
 class GeneticEvolutionEngine:
     def __init__(self, exchange, symbol, population_size=50, generations=5):
         self.exchange = exchange
         self.symbol = symbol
-        self.population_size = population_size
-        self.generations = generations
+        self.population_size = max(2, int(population_size))
+        self.generations = max(0, int(generations))
         
     def generate_random_genome(self):
         return {
             'rsi_thresh': random.randint(30, 80),
             'atr_sl_mult': round(random.uniform(1.0, 3.0), 2),
             'atr_tp_mult': round(random.uniform(1.5, 5.0), 2),
-            'kelly_cap': round(random.uniform(0.5, 2.0), 2)
         }
         
     def calculate_fitness(self, df_sim, genome):
@@ -35,6 +49,13 @@ class GeneticEvolutionEngine:
             curr = df_sim.iloc[i]
             prev = df_sim.iloc[i-1]
             next_candle = df_sim.iloc[i+1]
+            required_values = (
+                curr['MACD_line'], curr['MACD_signal'], curr['RSI'], curr['ATR'],
+                prev['MACD_line'], prev['MACD_signal'], next_candle['open'],
+                next_candle['high'], next_candle['low'],
+            )
+            if not all(math.isfinite(float(value)) for value in required_values):
+                continue
             
             if not in_position:
                 macd_cross_up = prev['MACD_line'] <= prev['MACD_signal'] and curr['MACD_line'] > curr['MACD_signal']
@@ -45,12 +66,13 @@ class GeneticEvolutionEngine:
                     tp_price = entry_price + (atr_tp_mult * curr['ATR']) 
             else:
                 if next_candle['low'] <= sl_price:
-                    profit_pct -= (entry_price - sl_price) / entry_price
+                    profit_pct += _net_trade_return(entry_price, sl_price)
                     in_position = False
                 elif next_candle['high'] >= tp_price:
-                    profit_pct += (tp_price - entry_price) / entry_price
+                    profit_pct += _net_trade_return(entry_price, tp_price)
                     in_position = False
-                    
+        if in_position and len(df_sim):
+            profit_pct += _net_trade_return(entry_price, df_sim.iloc[-1]['close'])
         return profit_pct
 
     def run_evolution(self):
@@ -58,6 +80,11 @@ class GeneticEvolutionEngine:
         try:
             bars = self.exchange.fetch_ohlcv(self.symbol, '5m', limit=1000)
             df = pd.DataFrame(bars, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+            # Never reward an unfinished candle in an evolutionary evaluation.
+            df = df.iloc[:-1].copy()
+            if len(df) < 37:
+                logging.warning("Not enough closed candles to evolve %s", self.symbol)
+                return None
             
             macd = MACD(close=df['close'])
             df['MACD_line'] = macd.macd()
@@ -88,11 +115,12 @@ class GeneticEvolutionEngine:
                 scored_population.sort(key=lambda x: x[0], reverse=True)
                 
                 # Cắt bỏ 50% yếu kém
-                survivors = [x[1] for x in scored_population[:self.population_size//2]]
+                survivor_count = max(1, (self.population_size + 1) // 2)
+                survivors = [x[1] for x in scored_population[:survivor_count]]
                 
                 # Sinh sản & Đột biến (Crossover & Mutation)
                 new_generation = []
-                while len(new_generation) < self.population_size // 2:
+                while len(new_generation) < self.population_size - len(survivors):
                     parent1 = random.choice(survivors)
                     parent2 = random.choice(survivors)
                     
@@ -100,12 +128,15 @@ class GeneticEvolutionEngine:
                         'rsi_thresh': parent1['rsi_thresh'] if random.random() > 0.5 else parent2['rsi_thresh'],
                         'atr_sl_mult': parent1['atr_sl_mult'] if random.random() > 0.5 else parent2['atr_sl_mult'],
                         'atr_tp_mult': parent1['atr_tp_mult'] if random.random() > 0.5 else parent2['atr_tp_mult'],
-                        'kelly_cap': parent1['kelly_cap'] if random.random() > 0.5 else parent2['kelly_cap']
                     }
                     
-                    # Đột biến ngẫu nhiên 10%
+                    # Mutation must explore every parameter, not only RSI.
                     if random.random() < 0.1:
                         child['rsi_thresh'] = random.randint(30, 80)
+                    if random.random() < 0.1:
+                        child['atr_sl_mult'] = round(random.uniform(1.0, 3.0), 2)
+                    if random.random() < 0.1:
+                        child['atr_tp_mult'] = round(random.uniform(1.5, 5.0), 2)
                         
                     new_generation.append(child)
                     
