@@ -164,6 +164,12 @@ def check_whale_walls(exchange, symbol, limit=50):
     Quét Sổ Lệnh (Order Book) thời gian thực để tìm tường Mua/Bán của Cá Mập.
     """
     try:
+        try:
+            markets = exchange.markets
+        except AttributeError:
+            markets = None
+        if isinstance(markets, dict) and markets and symbol not in markets:
+            return 'NEUTRAL'
         order_book = exchange.fetch_order_book(symbol, limit=limit)
         bids = order_book['bids']
         asks = order_book['asks']

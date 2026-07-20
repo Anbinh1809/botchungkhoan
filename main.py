@@ -7,6 +7,7 @@ import json
 import os
 import logging
 import math
+import random
 import tempfile
 from logging.handlers import RotatingFileHandler
 import threading
@@ -16,21 +17,40 @@ from datetime import datetime
 from config import (API_KEY, SECRET_KEY, SYMBOLS, TIMEFRAME, RISK_PER_TRADE_PCT, 
                     MAX_DAILY_LOSS, ATR_SL_MULTIPLIER, ATR_TP_MULTIPLIER, 
                     MAX_DCA_STEPS, DCA_PRICE_DROP_PCT, DCA_MULTIPLIER, MAX_LEVERAGE,
-                    PAPER_TRADING, LIVE_TRADING_ACKNOWLEDGED, get_futures_leverage_overview,
-                    record_binance_futures_leverage_tiers, to_binance_usdm_symbol)
-from agents import AnalystAgent, RiskManagerAgent, ExecutionerAgent, OrderExecutionResult
-from backtest import run_auto_optimization
+                    DCA_ENABLED, EFFECTIVE_MAX_LEVERAGE,
+                    PAPER_TRADING, LIVE_TRADING_ACKNOWLEDGED, EXCHANGE_TIMEOUT_MS,
+                    MAX_EQUITY_DRAWDOWN_PCT, MAX_CONSECUTIVE_LOSSES,
+                    MAX_PORTFOLIO_RISK_PCT, MIN_AVG_QUOTE_VOLUME_USDT,
+                    LIQUIDITY_LOOKBACK_CANDLES, get_supported_symbols,
+                    FUTURES_SYMBOL_ALIASES,
+                    get_futures_leverage_overview,
+                    record_binance_futures_leverage_tiers, to_binance_usdm_symbol,
+                    resolve_exchange_symbol,
+                    SKYNET_EVOLUTION_ENABLED, ENTRY_ROUND_TRIP_COST_PCT)
+from agents import (
+    AnalystAgent,
+    RiskManagerAgent,
+    ExecutionerAgent,
+    OrderExecutionResult,
+    calculate_expected_value,
+)
+from backtest import run_walk_forward_optimization
 from ml_model import train_online_model
 from sentiment import get_fear_and_greed_index
 from memory import reflect_on_loss
-from regime import detect_market_regime
+from regime import detect_market_regime, get_market_regime_snapshot
 from adaptive_learning import (
     ADAPTIVE_HISTORY_FILE,
+    DecisionFunnel,
     PERFORMANCE_FILE,
     AdaptiveParameterTuner,
     PerformanceTracker,
     get_paper_readiness_snapshot,
 )
+from instance_lock import ProcessInstanceLock, remove_heartbeat, write_heartbeat
+from runtime_metrics import runtime_metrics
+from paper_ledger import repair_known_paper_ledger
+from shadow_ledger import ShadowTradingLedger
 
 sys.stdout.reconfigure(encoding='utf-8', line_buffering=True)
 
@@ -48,6 +68,9 @@ logging.basicConfig(
 POSITIONS_FILE = 'positions.json'
 PNL_FILE = 'pnl.json'
 SETTINGS_FILE = 'settings.json'
+INSTANCE_LOCK_FILE = 'bot_instance.lock'
+HEARTBEAT_FILE = 'bot_heartbeat.json'
+RISK_GUARD_STATE_FILE = 'risk_guard_state.json'
 
 file_lock = threading.Lock()
 # CRIT-03 FIX: Lock riêng bảo vệ active_positions dict khỏi race condition
@@ -55,6 +78,27 @@ file_lock = threading.Lock()
 positions_lock = threading.RLock()
 DEFAULT_SETTINGS = {"trade_spot": True, "trade_futures": False, "leverage": 10}
 PAPER_STARTING_BALANCE = 1000.0
+paper_mark_prices = {}
+paper_mark_lock = threading.RLock()
+
+# Keep the hot path responsive without reusing stale prices.  Current prices
+# come from one batched ticker request per scan, while candle data can safely
+# be reused until the next refresh window.
+OHLCV_CACHE_TTLS = {
+    # A 5m candle does not change its closed-candle indicators every scan.
+    # Keep live prices uncached via fetch_current_prices(), while reusing the
+    # candle frame long enough to avoid refetching it every ~10s scan cycle.
+    '5m': 30.0,
+    '1h': 300.0,
+}
+MAX_OHLCV_CACHE_ENTRIES = 256
+EXCHANGE_RETRY_ATTEMPTS = 2
+EXCHANGE_RETRY_BASE_DELAY_SECONDS = 0.15
+OHLCV_COLUMNS = ['timestamp', 'open', 'high', 'low', 'close', 'volume']
+_ohlcv_cache = {}
+_ohlcv_cache_lock = threading.RLock()
+SCAN_INTERVAL_SECONDS = 8.0
+SYMBOL_SUBMISSION_JITTER_SECONDS = 0.02
 
 
 def _finite_number(value, default=0.0):
@@ -63,6 +107,78 @@ def _finite_number(value, default=0.0):
     except (TypeError, ValueError):
         return default
     return number if math.isfinite(number) else default
+
+
+def _risk_gate_reason(risk_reason):
+    """Map risk-manager diagnostics to one stable decision-funnel gate."""
+    text = str(risk_reason or "").upper()
+    if "EXPECTED_VALUE_VETO" in text:
+        return "expected_value_veto"
+    if "VETO" in text:
+        return "fud_veto"
+    return "risk_rejected"
+
+
+def _is_retryable_exchange_error(error):
+    """Retry only transient network/rate-limit failures, never bad symbols."""
+    retryable_types = tuple(
+        error_type
+        for error_type in (
+            getattr(ccxt, "NetworkError", None),
+            getattr(ccxt, "RequestTimeout", None),
+            getattr(ccxt, "RateLimitExceeded", None),
+        )
+        if isinstance(error_type, type)
+    )
+    if retryable_types and isinstance(error, retryable_types):
+        return True
+    message = str(error or "").lower()
+    return any(
+        marker in message
+        for marker in (
+            "429",
+            "rate limit",
+            "timeout",
+            "timed out",
+            "connection reset",
+            "temporarily unavailable",
+        )
+    )
+
+
+def _exchange_retry_delay(attempt):
+    """Bound retry delay so one bad endpoint cannot stall the scan loop."""
+    base = EXCHANGE_RETRY_BASE_DELAY_SECONDS * (2 ** max(0, int(attempt)))
+    return min(0.75, base + random.uniform(0.0, 0.05))
+
+
+def _sanitize_ohlcv_payload(bars):
+    """Drop malformed, non-finite and duplicate candles before caching."""
+    try:
+        frame = pd.DataFrame([] if bars is None else bars, columns=OHLCV_COLUMNS)
+    except (TypeError, ValueError):
+        return pd.DataFrame(columns=OHLCV_COLUMNS)
+    if frame.empty:
+        return frame
+    raw_timestamp = frame['timestamp']
+    frame['timestamp'] = pd.to_datetime(raw_timestamp, unit='ms', errors='coerce')
+    if frame['timestamp'].isna().all():
+        frame['timestamp'] = pd.to_datetime(raw_timestamp, errors='coerce')
+    for column in OHLCV_COLUMNS[1:]:
+        frame[column] = pd.to_numeric(frame[column], errors='coerce')
+    frame = frame.replace([np.inf, -np.inf], np.nan).dropna(subset=OHLCV_COLUMNS)
+    frame = frame[
+        (frame['open'] > 0)
+        & (frame['high'] > 0)
+        & (frame['low'] > 0)
+        & (frame['close'] > 0)
+        & (frame['volume'] >= 0)
+    ]
+    return (
+        frame.sort_values('timestamp')
+        .drop_duplicates(subset=['timestamp'], keep='last')
+        .reset_index(drop=True)
+    )
 
 
 def _setting_bool(value, default=False):
@@ -170,11 +286,15 @@ def _save_positions_unlocked(positions):
         logging.error(f"⚠️ Lỗi lưu positions (unlocked): {e}")
 
 
-def _position_leverage(position, fallback_leverage):
+def _position_leverage(position, fallback_leverage, leverage_cap=MAX_LEVERAGE):
     """Prefer stored leverage and infer it for legacy Futures positions when possible."""
     try:
+        cap = max(1, min(MAX_LEVERAGE, int(leverage_cap)))
+    except (TypeError, ValueError):
+        cap = MAX_LEVERAGE
+    try:
         stored_leverage = int(position.get('leverage'))
-        return max(1, min(MAX_LEVERAGE, stored_leverage))
+        return max(1, min(cap, stored_leverage))
     except (AttributeError, TypeError, ValueError):
         pass
 
@@ -182,14 +302,63 @@ def _position_leverage(position, fallback_leverage):
         margin = float(position.get('total_amount_usdt') or 0)
         notional = float(position.get('total_amount_coin') or 0) * float(position.get('average_price') or 0)
         if margin > 0 and notional > 0:
-            return max(1, min(MAX_LEVERAGE, int(round(notional / margin))))
+            return max(1, min(cap, int(round(notional / margin))))
     except (AttributeError, TypeError, ValueError):
         pass
 
     try:
-        return max(1, min(MAX_LEVERAGE, int(fallback_leverage)))
+        return max(1, min(cap, int(fallback_leverage)))
     except (TypeError, ValueError):
         return 1
+
+
+def _load_risk_guard_state():
+    """Load only finite, non-secret risk guard state across restarts."""
+    payload = load_json(RISK_GUARD_STATE_FILE)
+    if not isinstance(payload, dict):
+        payload = {}
+    return {
+        'date': str(payload.get('date') or datetime.now().strftime('%Y-%m-%d')),
+        'peak_equity': max(0.0, _finite_number(payload.get('peak_equity'), PAPER_STARTING_BALANCE)),
+        'halt_reason': str(payload.get('halt_reason') or '')[:160],
+        'updated_at': _finite_number(payload.get('updated_at'), 0.0),
+    }
+
+
+def _save_risk_guard_state(state):
+    if not isinstance(state, dict):
+        return
+    safe_state = {
+        'schema_version': 1,
+        'date': str(state.get('date') or datetime.now().strftime('%Y-%m-%d')),
+        'peak_equity': max(0.0, _finite_number(state.get('peak_equity'))),
+        'halt_reason': str(state.get('halt_reason') or '')[:160],
+        'updated_at': time.time(),
+    }
+    save_json(safe_state, RISK_GUARD_STATE_FILE)
+
+
+def _assess_liquidity(df):
+    """Return a conservative quote-volume check using closed candles only."""
+    if not isinstance(df, pd.DataFrame) or len(df) < LIQUIDITY_LOOKBACK_CANDLES + 2:
+        return False, 0.0, 'not_enough_closed_candles'
+    try:
+        closed = df.iloc[-(LIQUIDITY_LOOKBACK_CANDLES + 1):-1]
+        quote_volume = pd.to_numeric(closed['close'], errors='coerce') * pd.to_numeric(
+            closed['volume'], errors='coerce'
+        )
+        values = quote_volume.replace([np.inf, -np.inf], np.nan).dropna()
+        values = values[values > 0]
+        if len(values) < max(4, LIQUIDITY_LOOKBACK_CANDLES // 2):
+            return False, 0.0, 'invalid_quote_volume'
+        average_quote_volume = float(values.mean())
+        if not math.isfinite(average_quote_volume):
+            return False, 0.0, 'non_finite_quote_volume'
+        if average_quote_volume < MIN_AVG_QUOTE_VOLUME_USDT:
+            return False, average_quote_volume, 'below_minimum_quote_volume'
+        return True, average_quote_volume, 'ok'
+    except (KeyError, TypeError, ValueError):
+        return False, 0.0, 'missing_volume_columns'
 
 _pnl_cache = None
 _pnl_last_mtime = 0
@@ -241,9 +410,48 @@ def get_total_pnl():
         pnl_data = _load_pnl_cached()
         return sum(_finite_number(value) for value in pnl_data.values()) if pnl_data else 0.0
 
+
+def _paper_unrealized_pnl():
+    """Mark paper positions so risk controls see open losses, not only closes."""
+    if not PAPER_TRADING:
+        return 0.0
+    positions = load_positions()
+    with paper_mark_lock:
+        marks = dict(paper_mark_prices)
+    unrealized = 0.0
+    for position_key, position in positions.items():
+        symbol, market = position_key.rsplit('_', 1)
+        # A legacy position without an exchange symbol must not be marked with
+        # a renamed asset's price (for example RNDR -> RENDER).  Keep its last
+        # known local price until a human reconciles the position.
+        has_alias = str(symbol).upper() in FUTURES_SYMBOL_ALIASES
+        stored_exchange_symbol = position.get('exchange_symbol') if isinstance(position, dict) else None
+        if has_alias and not stored_exchange_symbol:
+            mark_price = position.get('last_price', position.get('average_price'))
+        else:
+            mark_price = marks.get(symbol, position.get('last_price', position.get('average_price')))
+        profit, _ = _position_pnl(position, mark_price, market)
+        unrealized += _finite_number(profit)
+    return unrealized
+
+
+def get_paper_risk_snapshot():
+    """Expose realized plus marked-to-market paper risk for guards and tests."""
+    realized = get_total_pnl()
+    unrealized = _paper_unrealized_pnl()
+    return {
+        'realized_pnl': realized,
+        'unrealized_pnl': unrealized,
+        'total_pnl': realized + unrealized,
+        'equity': PAPER_STARTING_BALANCE + realized + unrealized,
+        'daily_pnl': get_daily_pnl(),
+        'daily_marked_pnl': get_daily_pnl() + unrealized,
+    }
+
 def init_exchange(market_type='spot'):
     options = {
         'enableRateLimit': True,
+        'timeout': EXCHANGE_TIMEOUT_MS,
     }
     if PAPER_TRADING:
         logging.warning("Paper trading is enabled: exchange credentials are intentionally disabled.")
@@ -273,11 +481,150 @@ def init_exchange(market_type='spot'):
         
     return exchange
 
-def fetch_data(exchange, symbol, timeframe, limit=50):
-    bars = exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
-    df = pd.DataFrame(bars, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
-    df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
-    return df
+def fetch_data(exchange, symbol, timeframe, limit=50, cache_ttl=None):
+    """Fetch OHLCV with a bounded cache; never cache live ticker prices."""
+    ttl = OHLCV_CACHE_TTLS.get(str(timeframe), 0.0) if cache_ttl is None else max(0.0, float(cache_ttl))
+    cache_key = (id(exchange), str(symbol), str(timeframe), int(limit))
+    now = time.monotonic()
+    if ttl > 0:
+        with _ohlcv_cache_lock:
+            cached = _ohlcv_cache.get(cache_key)
+            if cached and now < cached['expires_at']:
+                runtime_metrics.record_cache('ohlcv', 'hit')
+                return cached['data'].copy(deep=True)
+            runtime_metrics.record_cache('ohlcv', 'miss')
+
+    exchange_symbol = resolve_exchange_symbol(exchange, symbol)
+    if not exchange_symbol:
+        runtime_metrics.record_market(symbol, 'unavailable', reason='market_not_loaded')
+        logging.warning("[MARKET] Bỏ qua %s: không có Futures contract hợp lệ trên CCXT.", symbol)
+        return pd.DataFrame(columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+    fetch_started = time.perf_counter()
+    bars = None
+    for attempt in range(EXCHANGE_RETRY_ATTEMPTS):
+        try:
+            bars = exchange.fetch_ohlcv(exchange_symbol, timeframe, limit=limit)
+            break
+        except ccxt.BadSymbol:
+            runtime_metrics.record_market(symbol, 'unavailable', reason='ccxt_bad_symbol')
+            runtime_metrics.record_latency(
+                'ohlcv_fetch', (time.perf_counter() - fetch_started) * 1000,
+                symbol=symbol, status='bad_symbol'
+            )
+            logging.warning(
+                "[MARKET] Bỏ qua %s: CCXT không nhận diện contract %s.",
+                symbol,
+                exchange_symbol,
+            )
+            return pd.DataFrame(columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+        except Exception as exc:
+            if attempt + 1 < EXCHANGE_RETRY_ATTEMPTS and _is_retryable_exchange_error(exc):
+                delay = _exchange_retry_delay(attempt)
+                runtime_metrics.record_latency(
+                    'exchange_retry', delay * 1000, symbol=symbol, status='retry'
+                )
+                logging.debug(
+                    "Retrying OHLCV for %s after transient exchange error (%d/%d).",
+                    symbol,
+                    attempt + 1,
+                    EXCHANGE_RETRY_ATTEMPTS,
+                )
+                time.sleep(delay)
+                continue
+            runtime_metrics.record_latency(
+                'ohlcv_fetch', (time.perf_counter() - fetch_started) * 1000,
+                symbol=symbol, status='error'
+            )
+            raise
+    runtime_metrics.record_latency(
+        'ohlcv_fetch', (time.perf_counter() - fetch_started) * 1000,
+        symbol=symbol,
+    )
+    df = _sanitize_ohlcv_payload(bars)
+    if df.empty:
+        runtime_metrics.record_latency(
+            'ohlcv_payload', 0.0, symbol=symbol, status='invalid_payload'
+        )
+        logging.warning("[MARKET] Bỏ qua %s: OHLCV payload không hợp lệ hoặc rỗng.", symbol)
+        return df
+    if ttl > 0:
+        with _ohlcv_cache_lock:
+            if cache_key not in _ohlcv_cache and len(_ohlcv_cache) >= MAX_OHLCV_CACHE_ENTRIES:
+                _ohlcv_cache.pop(next(iter(_ohlcv_cache)), None)
+            _ohlcv_cache[cache_key] = {
+                'expires_at': now + ttl,
+                'data': df.copy(deep=True),
+            }
+        runtime_metrics.record_cache('ohlcv', 'write')
+    return df.copy(deep=True)
+
+
+def fetch_current_prices(exchange, symbols):
+    """Fetch current prices in one public batch, failing back to candle data."""
+    if not symbols or not getattr(exchange, 'has', {}).get('fetchTickers'):
+        return {}
+    symbol_map = {
+        symbol: resolve_exchange_symbol(exchange, symbol)
+        for symbol in symbols
+    }
+    symbol_map = {symbol: market_symbol for symbol, market_symbol in symbol_map.items() if market_symbol}
+    if not symbol_map:
+        return {}
+    ticker_started = time.perf_counter()
+    tickers = None
+    for attempt in range(EXCHANGE_RETRY_ATTEMPTS):
+        try:
+            tickers = exchange.fetch_tickers(list(symbol_map.values()))
+            break
+        except Exception as exc:
+            if attempt + 1 < EXCHANGE_RETRY_ATTEMPTS and _is_retryable_exchange_error(exc):
+                delay = _exchange_retry_delay(attempt)
+                runtime_metrics.record_latency(
+                    'exchange_retry', delay * 1000, status='retry'
+                )
+                logging.debug(
+                    "Retrying ticker batch after transient exchange error (%d/%d).",
+                    attempt + 1,
+                    EXCHANGE_RETRY_ATTEMPTS,
+                )
+                time.sleep(delay)
+                continue
+            runtime_metrics.record_latency(
+                'ticker_batch', (time.perf_counter() - ticker_started) * 1000,
+                status='error'
+            )
+            logging.debug("Could not fetch batched tickers: %s", exc)
+            return {}
+    runtime_metrics.record_latency(
+        'ticker_batch', (time.perf_counter() - ticker_started) * 1000
+    )
+    prices = {}
+    for symbol, market_symbol in symbol_map.items():
+        ticker = tickers.get(market_symbol, {}) if isinstance(tickers, dict) else {}
+        if not isinstance(ticker, dict):
+            continue
+        price = _finite_number(ticker.get('last', ticker.get('close')), math.nan)
+        if math.isfinite(price) and price > 0:
+            prices[symbol] = price
+    return prices
+
+
+def _settle_shadow_with_ohlcv_fallback(shadow_ledger, symbol, current_price, ticker_prices):
+    """Use a validated candle close for Shadow only when a ticker is absent."""
+    if not isinstance(ticker_prices, dict) or symbol in ticker_prices:
+        return 0
+    return shadow_ledger.mark_prices({symbol: current_price})
+
+
+def _closed_candle_key(df):
+    """Return the latest closed candle timestamp used for analysis caching."""
+    if not isinstance(df, pd.DataFrame) or len(df) < 2:
+        return None
+    try:
+        value = df.iloc[-2].get('timestamp')
+    except (IndexError, AttributeError):
+        return None
+    return str(value)
 
 # Cache balance để tránh gọi API mỗi 20 giây
 _balance_cache = {}
@@ -291,7 +638,7 @@ def get_balance(exchange, market_type='spot'):
     # Paper trading has no need for a private exchange call. Keep the virtual
     # wallet tied to realized paper PnL so the dashboard remains consistent.
     if PAPER_TRADING:
-        virtual_balance = PAPER_STARTING_BALANCE + get_total_pnl()
+        virtual_balance = PAPER_STARTING_BALANCE + get_total_pnl() + _paper_unrealized_pnl()
         _balance_cache[cache_key] = virtual_balance
         _balance_cache_time[cache_key] = now
         return virtual_balance
@@ -330,7 +677,23 @@ def place_real_order(exchange, symbol, side, amount, market_type='spot', reduce_
     Hàm đặt lệnh THẬT trên Binance
     side: 'buy' hoặc 'sell'
     """
-    return _place_real_order_safe(exchange, symbol, side, amount, market_type, reduce_only)
+    try:
+        result = _place_real_order_safe(exchange, symbol, side, amount, market_type, reduce_only)
+    except Exception:
+        _record_execution_metric_safely('error', market_type, reduce_only)
+        raise
+    submitted = _finite_number(result.submitted_amount)
+    outcome = 'complete' if result.complete else 'partial' if submitted > 0 else 'rejected'
+    _record_execution_metric_safely(outcome, market_type, reduce_only)
+    return result
+
+
+def _record_execution_metric_safely(outcome, market_type, reduce_only):
+    """Never let optional observability alter a direct exchange outcome."""
+    try:
+        runtime_metrics.record_execution(outcome, market_type, reduce_only)
+    except Exception as exc:
+        logging.warning("Could not record direct-order metrics: %s", exc)
 
 
 def _normalized_order_amount(exchange, symbol, amount):
@@ -359,7 +722,14 @@ def _refresh_binance_futures_leverage_limits(exchange):
     if not _has_exchange_credentials(exchange):
         return 0
     try:
-        exchange_symbols = [to_binance_usdm_symbol(symbol) for symbol in SYMBOLS]
+        exchange_symbols = []
+        for symbol in SYMBOLS:
+            exchange_symbol = resolve_exchange_symbol(exchange, symbol)
+            if exchange_symbol:
+                exchange_symbols.append(to_binance_usdm_symbol(exchange_symbol))
+        if not exchange_symbols:
+            logging.warning("Binance Futures has no supported project symbols for leverage sync.")
+            return 0
         tiers_by_symbol = exchange.fetch_leverage_tiers(exchange_symbols)
         refreshed = record_binance_futures_leverage_tiers(tiers_by_symbol)
         if refreshed:
@@ -394,7 +764,9 @@ def _place_real_order_safe(exchange, symbol, side, amount, market_type, reduce_o
             error="Live trading requires an explicit LIVE_TRADING_ACK acknowledgement",
         )
 
-    exchange_symbol = to_binance_usdm_symbol(symbol) if market_type == 'future' else symbol
+    exchange_symbol = resolve_exchange_symbol(exchange, symbol)
+    if not exchange_symbol:
+        return OrderExecutionResult(amount, error=f"No active exchange market for {symbol}")
     amount = _normalized_order_amount(exchange, exchange_symbol, amount)
     if not math.isfinite(amount) or amount <= 0:
         return OrderExecutionResult(amount, error="Order amount rounded to zero")
@@ -469,8 +841,33 @@ def _position_pnl(position, current_price, market, amount=None):
     fees = close_amount * (average_price + current_price) * fee_rate
     profit_usdt = gross_profit - fees
     allocated_margin = total_margin * (close_amount / total_coin)
+    # Isolated Futures cannot lose more than the margin assigned to the
+    # closed quantity.  Capping Paper losses prevents a stale/gapped price
+    # from creating an impossible negative wallet.
+    if market == 'FUTURE' and allocated_margin > 0:
+        profit_usdt = max(-allocated_margin, profit_usdt)
     profit_pct = profit_usdt / allocated_margin if allocated_margin > 0 else 0.0
     return profit_usdt, profit_pct
+
+
+def _position_symbol_is_compatible(symbol, position, exchange):
+    """Reject legacy positions whose project symbol maps to a new market."""
+    if not isinstance(position, dict):
+        return False
+    resolved = resolve_exchange_symbol(exchange, symbol)
+    if not resolved:
+        return False
+    stored = str(position.get('exchange_symbol') or '').strip().upper()
+    if stored:
+        return stored == str(resolved).upper()
+    options = getattr(exchange, 'options', {})
+    default_type = str(options.get('defaultType', '')).lower() if isinstance(options, dict) else ''
+    expected_legacy = (
+        to_binance_usdm_symbol(symbol)
+        if default_type in {'future', 'futures', 'swap'}
+        else str(symbol).upper()
+    )
+    return str(resolved).upper() == expected_legacy
 
 
 def _reduce_local_position(position, filled_amount):
@@ -545,9 +942,13 @@ def _reflect_on_loss_async(*args):
 def _position_dqn_state(position, risk_manager, sentiment_score, macro_trend, rsi_value, active_count):
     """Train DQN on the state that existed when the position was opened."""
     candidate = position.get('dqn_state') if isinstance(position, dict) else None
-    if isinstance(candidate, (list, tuple)) and len(candidate) == 5:
+    if isinstance(candidate, (list, tuple)):
         state = [_finite_number(value, math.nan) for value in candidate]
-        if all(math.isfinite(value) for value in state):
+        expected_dim = getattr(getattr(risk_manager, 'dqn', None), 'state_dim', len(state))
+        if len(state) < expected_dim:
+            state.extend([0.0] * (expected_dim - len(state)))
+        state = state[:expected_dim]
+        if len(state) == expected_dim and all(math.isfinite(value) for value in state):
             return state
     return risk_manager.get_dqn_state(sentiment_score, macro_trend, rsi_value, active_count)
 
@@ -677,6 +1078,9 @@ def _normalize_position_for_management(position):
     return True
 
 def background_evolution_thread():
+    if not SKYNET_EVOLUTION_ENABLED:
+        logging.info("[META-LEARNING] Strategy evolution disabled by local policy.")
+        return
     from evolution import GeneticEvolutionEngine
     from config import SYMBOLS
     import time
@@ -726,9 +1130,10 @@ def run_bot():
         "and evidence-gated adaptive tuning remain active."
     )
     
-    # Khởi động thread chạy ngầm Meta-Learning
-    evo_thread = threading.Thread(target=background_evolution_thread, daemon=True)
-    evo_thread.start()
+    # Do not allocate a long-lived evolution thread while strategy evolution is disabled.
+    if SKYNET_EVOLUTION_ENABLED:
+        evo_thread = threading.Thread(target=background_evolution_thread, daemon=True)
+        evo_thread.start()
     
     analyst = AnalystAgent()
     risk_manager = RiskManagerAgent()
@@ -739,9 +1144,13 @@ def run_bot():
     dqn_thread.start()
     
     # ADAPTIVE LEARNING ENGINE: Thông minh hơn qua từng giây, từng phút
+    repair_known_paper_ledger()
     _migrate_legacy_paper_equity_history()
     perf_tracker = PerformanceTracker()
+    perf_tracker.persist()
     adaptive_tuner = AdaptiveParameterTuner(perf_tracker)
+    decision_funnel = DecisionFunnel()
+    shadow_ledger = ShadowTradingLedger(round_trip_cost_pct=ENTRY_ROUND_TRIP_COST_PCT)
     
 
     exchange_spot = init_exchange('spot')
@@ -754,9 +1163,18 @@ def run_bot():
         for position_key, position in active_positions.items():
             if not isinstance(position, dict):
                 continue
-            if position_key.endswith('_FUTURE') and not position.get('leverage'):
-                position['leverage'] = _position_leverage(position, 1)
-                migrated_positions = True
+            if position_key.endswith('_FUTURE'):
+                previous_leverage = position.get('leverage')
+                normalized_leverage = _position_leverage(
+                    position,
+                    1,
+                    EFFECTIVE_MAX_LEVERAGE,
+                )
+                if previous_leverage != normalized_leverage:
+                    # Normalize metadata only; preserve quantity, notional,
+                    # entry price, and the existing Paper PnL ledger.
+                    position['leverage'] = normalized_leverage
+                    migrated_positions = True
             if PAPER_TRADING:
                 if position.get('real_order') or position.get('mode') != 'paper':
                     position['real_order'] = False
@@ -812,12 +1230,16 @@ def run_bot():
         with positions_lock:
             for k in keys_to_remove:
                 del active_positions[k]
+                logging.debug("Removed reconciled stale position %s.", k)
             
             _save_positions_unlocked(active_positions)
     except Exception as e:
         logging.error(f"⚠️ Lỗi đồng bộ trạng thái: {e}")
 
-    last_optimization_time = 0
+    # Keep the first market scan responsive; optimization remains hourly and
+    # advisory-only after startup.
+    last_optimization_time = time.time()
+    optimization_symbol_index = 0
     current_atr_sl_mult = ATR_SL_MULTIPLIER
     current_atr_tp_mult = ATR_TP_MULTIPLIER
     current_rsi_thresh = 70
@@ -829,7 +1251,27 @@ def run_bot():
     last_unverified_futures_leverage_symbols = set()
     loop_count = 0
     last_skynet_time = time.time()
-    max_peak_equity = 0.0
+    risk_guard_state = _load_risk_guard_state()
+    today_key = datetime.now().strftime('%Y-%m-%d')
+    if risk_guard_state['date'] != today_key:
+        risk_guard_state = {
+            'date': today_key,
+            'peak_equity': PAPER_STARTING_BALANCE if PAPER_TRADING else 0.0,
+            'halt_reason': '',
+            'updated_at': 0.0,
+        }
+    historical_peak_equity = max(
+        (_finite_number(snapshot.get('equity'), 0.0) for snapshot in perf_tracker.equity_curve),
+        default=0.0,
+    )
+    max_peak_equity = max(
+        risk_guard_state.get('peak_equity', 0.0),
+        PAPER_STARTING_BALANCE if PAPER_TRADING else 0.0,
+        historical_peak_equity,
+    )
+    risk_guard_state['peak_equity'] = max_peak_equity
+    last_risk_halt_reason = ''
+    risk_guard_last_save = 0.0
     last_perf_snapshot_time = 0
     
     last_settings_time = 0
@@ -844,6 +1286,9 @@ def run_bot():
         last_strategy_mtime = os.path.getmtime('strategy.py')
 
     pending_entries = {}
+    heartbeat_last_write = 0.0
+    last_training_candles = {}
+    last_training_candles_lock = threading.RLock()
 
     def reserve_entry(entry_key, symbol, signal):
         """Reserve a slot before submitting an order so parallel workers share limits."""
@@ -854,6 +1299,7 @@ def run_bot():
             limit_positions.update(pending_entries)
             limit_reason = risk_manager.entry_limit_reason(symbol, signal, limit_positions)
             if limit_reason:
+                decision_funnel.record('entry_slot_rejected', symbol, signal)
                 return False, limit_reason
             pending_entries[entry_key] = {'type': 'LONG' if signal == 'BUY' else 'SHORT'}
             return True, None
@@ -865,15 +1311,29 @@ def run_bot():
             if position is not None:
                 active_positions[entry_key] = position
                 _save_positions_unlocked(active_positions)
+                decision_funnel.record('entry_opened', entry_key, position.get('type'))
     
     while True:
         try:
+            scan_started = time.perf_counter()
+            if time.time() - heartbeat_last_write >= 30:
+                write_heartbeat(
+                    HEARTBEAT_FILE,
+                    {
+                        'pid': os.getpid(),
+                        'status': 'running',
+                        'mode': 'paper' if PAPER_TRADING else 'live',
+                    },
+                )
+                heartbeat_last_write = time.time()
             if os.path.exists('strategy.py'):
                 current_mtime = os.path.getmtime('strategy.py')
                 if current_mtime > last_strategy_mtime:
                     import importlib
                     importlib.reload(sys.modules['strategy'])
                     last_strategy_mtime = current_mtime
+                    with last_training_candles_lock:
+                        last_training_candles.clear()
                     logging.info("♻️ [SKYNET] Đã tải lại mã gen chiến lược mới (Hot Reload) thành công!")
                     
             # Tối ưu I/O: Chỉ đọc settings từ file mỗi 10 giây thay vì mỗi vòng lặp
@@ -900,9 +1360,9 @@ def run_bot():
                 logging.warning("Both markets were enabled; using Spot only to avoid duplicate exposure.")
                 trade_futures = False
             try:
-                requested_leverage = max(1, min(MAX_LEVERAGE, int(settings.get("leverage", 10))))
+                requested_leverage = max(1, min(EFFECTIVE_MAX_LEVERAGE, int(settings.get("leverage", 10))))
             except (TypeError, ValueError):
-                requested_leverage = 10
+                requested_leverage = min(10, EFFECTIVE_MAX_LEVERAGE)
             futures_leverage_details = get_futures_leverage_overview(SYMBOLS)
             futures_leverages = {
                 symbol: min(requested_leverage, futures_leverage_details[symbol]["max_leverage"])
@@ -947,7 +1407,11 @@ def run_bot():
                             next_configured_leverages[sym] = symbol_leverage
                             continue
                         try:
-                            exchange_future.set_leverage(symbol_leverage, to_binance_usdm_symbol(sym))
+                            exchange_symbol = resolve_exchange_symbol(exchange_future, sym)
+                            if not exchange_symbol:
+                                logging.warning("Skipping leverage setup for unavailable Futures symbol %s", sym)
+                                continue
+                            exchange_future.set_leverage(symbol_leverage, exchange_symbol)
                             next_configured_leverages[sym] = symbol_leverage
                         except Exception as exc:
                             logging.warning("Could not set Futures leverage for %s: %s", sym, exc)
@@ -958,27 +1422,56 @@ def run_bot():
             now = time.time()
             if now - last_optimization_time >= 3600:
                 logging.info("⏳ Đang tạo đề xuất tối ưu hóa để kiểm chứng trên paper data...")
-                best_params = run_auto_optimization(exchange_spot, SYMBOLS[0], TIMEFRAME)
+                champion_params = {
+                    'atr_sl_mult': current_atr_sl_mult,
+                    'atr_tp_mult': current_atr_tp_mult,
+                    'rsi_thresh': current_rsi_thresh,
+                }
+                optimization_symbol = SYMBOLS[optimization_symbol_index % len(SYMBOLS)]
+                optimization_symbol_index += 1
+                optimization_market = 'future' if trade_futures else 'spot'
+                optimization_exchange = exchange_future if trade_futures else exchange_spot
+                optimization_result = run_walk_forward_optimization(
+                    optimization_exchange,
+                    optimization_symbol,
+                    TIMEFRAME,
+                    champion_params=champion_params,
+                    market_type=optimization_market,
+                )
                 save_json(
                     {
-                        'status': 'pending_evidence',
+                        'status': optimization_result.get('status', 'error'),
                         'generated_at': now,
-                        'symbol': SYMBOLS[0],
-                        'parameters': best_params,
-                        'note': 'Proposal only; active parameters are changed by the evidence-gated adaptive tuner.',
+                        'symbol': optimization_symbol,
+                        'market_type': optimization_market,
+                        'champion_params': optimization_result.get('champion_params', champion_params),
+                        'challenger_params': optimization_result.get('challenger_params'),
+                        'candidate_count': optimization_result.get('candidate_count', 0),
+                        'selection_counts': optimization_result.get('selection_counts', {}),
+                        'regime': optimization_result.get('regime', 'UNKNOWN'),
+                        'cost_model': optimization_result.get('cost_model', {}),
+                        'champion_metrics': optimization_result.get('champion', {}),
+                        'challenger_metrics': optimization_result.get('challenger', {}),
+                        'decision': optimization_result.get('decision', {}),
+                        'folds': optimization_result.get('folds', []),
+                        'note': 'Walk-forward proposal only; active parameters remain unchanged until manual review.',
                     },
                     'optimization_candidates.json',
                 )
                 last_optimization_time = now
                 logging.info(
-                    "[OPTIMIZATION] Stored candidate ATR %s / RSI %s; active rules unchanged.",
-                    best_params['ATR_MULTIPLIER'],
-                    best_params['RSI_THRESH'],
+                    "[OPTIMIZATION] Stored walk-forward candidate status=%s; active rules unchanged.",
+                    optimization_result.get('status', 'error'),
                 )
                 
             # 1.5 ADAPTIVE TUNING (Thông minh hơn mỗi 5 phút)
-            if adaptive_tuner.should_tune():
-                regime_for_tune = detect_market_regime(fetch_data(exchange_spot, SYMBOLS[0], TIMEFRAME, limit=200))
+            if adaptive_tuner.should_tune(
+                perf_tracker.get_performance_summary().get('total_trades', 0)
+            ):
+                tuning_exchange = exchange_future if trade_futures else exchange_spot
+                regime_for_tune = detect_market_regime(
+                    fetch_data(tuning_exchange, SYMBOLS[0], TIMEFRAME, limit=200)
+                )
                 adaptive_params = adaptive_tuner.tune(regime_for_tune)
                 current_atr_sl_mult = adaptive_params.get('atr_sl_mult', current_atr_sl_mult)
                 current_atr_tp_mult = adaptive_params.get('atr_tp_mult', ATR_TP_MULTIPLIER)
@@ -991,58 +1484,309 @@ def run_bot():
                 last_skynet_time = now
             
             today_pnl = get_daily_pnl()
-            if today_pnl <= -MAX_DAILY_LOSS and len(active_positions) == 0:
-                logging.warning(f"🛑 Chạm MAX DAILY LOSS ({today_pnl:.2f}$). Bot ngủ đông tới mai.")
-                time.sleep(3600)
-                continue
+            paper_risk = get_paper_risk_snapshot() if PAPER_TRADING else None
+            risk_halt_entries = bool(
+                paper_risk and paper_risk['daily_marked_pnl'] <= -MAX_DAILY_LOSS
+            ) or (not PAPER_TRADING and today_pnl <= -MAX_DAILY_LOSS)
+            if risk_halt_entries:
+                logging.warning(
+                    "🛑 Entry/DCA halt: marked daily PnL %.2f$ reached the %.2f$ loss limit; "
+                    "existing positions remain managed for exits.",
+                    paper_risk['daily_marked_pnl'] if paper_risk else today_pnl,
+                    -MAX_DAILY_LOSS,
+                )
                 
             balance_spot = get_balance(exchange_spot, 'spot')
             balance_future = get_balance(exchange_future, 'future')
             
             total_equity = balance_spot if trade_spot else balance_future if trade_futures else 0.0
+            risk_state_before = (
+                risk_guard_state.get('date'),
+                risk_guard_state.get('peak_equity'),
+                risk_guard_state.get('halt_reason'),
+            )
+            risk_reasons = []
+            current_day = datetime.now().strftime('%Y-%m-%d')
+            risk_manager.reset_streak_if_new_day(current_day)
+            if risk_guard_state.get('date') != current_day:
+                risk_guard_state.update({
+                    'date': current_day,
+                    'peak_equity': total_equity,
+                    'halt_reason': '',
+                })
+                max_peak_equity = total_equity
             if total_equity > max_peak_equity:
                 max_peak_equity = total_equity
-            elif max_peak_equity > 0 and total_equity < max_peak_equity * 0.85:
-                logging.warning(f"🛑 [DRAWDOWN] Vốn giảm >15% từ đỉnh ({max_peak_equity:.2f}$). Bot ngủ đông 1 giờ để bảo vệ vốn.")
-                time.sleep(3600)
-                continue
+            risk_guard_state['peak_equity'] = max_peak_equity
+            if max_peak_equity > 0:
+                drawdown = max(0.0, (max_peak_equity - total_equity) / max_peak_equity)
+                if drawdown >= MAX_EQUITY_DRAWDOWN_PCT:
+                    risk_reasons.append(
+                        f"drawdown {drawdown:.1%} >= {MAX_EQUITY_DRAWDOWN_PCT:.1%}"
+                    )
+            if risk_manager.consecutive_losses >= MAX_CONSECUTIVE_LOSSES:
+                risk_reasons.append(
+                    f"losing streak {risk_manager.consecutive_losses} >= {MAX_CONSECUTIVE_LOSSES}"
+                )
+            if risk_reasons:
+                risk_halt_entries = True
+                risk_guard_state['halt_reason'] = '; '.join(risk_reasons)
+                if risk_guard_state['halt_reason'] != last_risk_halt_reason:
+                    logging.warning(
+                        "🛑 [RISK GUARD] Entry/DCA halted: %s; existing positions remain managed.",
+                        risk_guard_state['halt_reason'],
+                    )
+                    last_risk_halt_reason = risk_guard_state['halt_reason']
+            elif risk_guard_state.get('halt_reason'):
+                risk_guard_state['halt_reason'] = ''
+                last_risk_halt_reason = ''
+            risk_state_after = (
+                risk_guard_state.get('date'),
+                risk_guard_state.get('peak_equity'),
+                risk_guard_state.get('halt_reason'),
+            )
+            if risk_state_after != risk_state_before or time.time() - risk_guard_last_save >= 30:
+                _save_risk_guard_state(risk_guard_state)
+                risk_guard_last_save = time.time()
             
             sentiment_score, sentiment_status, is_extreme_fud = get_fear_and_greed_index()
+            active_exchange = exchange_future if trade_futures else exchange_spot
+            active_symbols = get_supported_symbols(active_exchange, SYMBOLS)
+            current_prices = fetch_current_prices(active_exchange, active_symbols)
+            # Settle hypothetical candidates using the same fresh batched prices
+            # as the Paper loop. This never touches positions or Paper PnL.
+            shadow_ledger.mark_prices(current_prices)
+
+            def bounded_trade_margin(balance, kelly_factor):
+                """Keep combined new-entry margin within the portfolio risk budget."""
+                raw_margin = max(
+                    0.0,
+                    _finite_number(balance) * RISK_PER_TRADE_PCT
+                    * max(0.0, _finite_number(kelly_factor))
+                    * max(0.0, _finite_number(adaptive_risk_factor, 1.0)),
+                )
+                portfolio_cap = max(0.0, total_equity * MAX_PORTFOLIO_RISK_PCT)
+                return min(raw_margin, portfolio_cap)
                 
             def process_symbol(symbol):
                     futures_leverage = futures_leverages.get(symbol, 1)
-                    df = fetch_data(exchange_spot, symbol, TIMEFRAME, limit=200)
-                    current_price = _finite_number(df.iloc[-1]['close'], math.nan)
+                    df = fetch_data(active_exchange, symbol, TIMEFRAME, limit=200)
+                    if not isinstance(df, pd.DataFrame) or len(df) < 3:
+                        logging.warning(
+                            "Skipping %s because market data is empty or too short (%s rows).",
+                            symbol,
+                            len(df) if isinstance(df, pd.DataFrame) else 0,
+                        )
+                        return
+                    liquidity_ok, quote_volume, liquidity_reason = _assess_liquidity(df)
+                    runtime_metrics.record_market(
+                        symbol,
+                        'accepted' if liquidity_ok else 'filtered',
+                        quote_volume,
+                        liquidity_reason,
+                    )
+                    liquidity_blocked = not liquidity_ok
+                    has_existing_position = False
+                    if not liquidity_ok:
+                        with positions_lock:
+                            has_existing_position = any(
+                                key.startswith(f'{symbol}_')
+                                for key in active_positions
+                            )
+                        if has_existing_position:
+                            decision_funnel.record(
+                                'liquidity_filter', symbol, 'HOLD',
+                                regime='NOT_ANALYZED',
+                                details=f'{liquidity_reason}; avg quote volume={quote_volume:.0f}',
+                            )
+                            logging.warning(
+                                "Managing existing %s position despite liquidity filter; new entries stay blocked.",
+                                symbol,
+                            )
+                        else:
+                            logging.debug(
+                                "Analyzing %s in shadow-only mode despite liquidity filter; no entry is allowed.",
+                                symbol,
+                            )
+                    with positions_lock:
+                        incompatible_positions = [
+                            key for key, position in active_positions.items()
+                            if key.startswith(f"{symbol}_")
+                            and not _position_symbol_is_compatible(symbol, position, active_exchange)
+                        ]
+                    if incompatible_positions:
+                        decision_funnel.record(
+                            'symbol_reconciliation_required', symbol, 'HOLD',
+                            regime='NOT_ANALYZED',
+                            details='Persisted position symbol no longer matches the active exchange market.',
+                        )
+                        logging.error(
+                            "Quarantining legacy position(s) %s: %s no longer matches the active exchange symbol. "
+                            "No mark, close, DCA, or new entry will be attempted until reconciliation.",
+                            ', '.join(incompatible_positions),
+                            symbol,
+                        )
+                        return
+                    current_price = _finite_number(current_prices.get(symbol), math.nan)
+                    if not math.isfinite(current_price):
+                        current_price = _finite_number(df.iloc[-1]['close'], math.nan)
                     if not math.isfinite(current_price) or current_price <= 0:
                         logging.warning("Skipping %s because the latest market price is invalid.", symbol)
                         return
+                    # If the batched ticker endpoint was temporarily unavailable,
+                    # reuse the already validated OHLCV close only to settle this
+                    # symbol's Shadow observations.  This never changes positions,
+                    # Paper PnL, or entry decisions.
+                    _settle_shadow_with_ohlcv_fallback(
+                        shadow_ledger, symbol, current_price, current_prices
+                    )
+                    if PAPER_TRADING:
+                        with paper_mark_lock:
+                            paper_mark_prices[symbol] = current_price
                 
                     # TIẾN HÓA TOÁN HỌC (Online Machine Learning)
                     # Huấn luyện mô hình ngay lập tức với dữ liệu nến mới nhất
-                    train_online_model(df, symbol=symbol)
+                    closed_candle = _closed_candle_key(df)
+                    with last_training_candles_lock:
+                        should_train = last_training_candles.get(symbol) != closed_candle
+                        if should_train:
+                            last_training_candles[symbol] = closed_candle
+                    if should_train and not liquidity_blocked:
+                        train_online_model(df, symbol=symbol)
                 
                     # Phân tích Regime
-                    regime = detect_market_regime(df)
+                    regime_snapshot = get_market_regime_snapshot(df)
+                    regime = regime_snapshot.get('regime', 'UNKNOWN')
                 
                     # MULTI-TIMEFRAME: Tải thêm nến 1H để làm la bàn định hướng
                     try:
-                        df_htf = fetch_data(exchange_spot, symbol, '1h', limit=250)
+                        df_htf = fetch_data(active_exchange, symbol, '1h', limit=250)
+                        if not isinstance(df_htf, pd.DataFrame) or len(df_htf) < 50:
+                            df_htf = None
                     except Exception as e:
                         logging.warning(f"⚠️ Không lấy được dữ liệu 1H cho {symbol}, dùng tạm LTF. Lỗi: {e}")
                         df_htf = None
                 
                     # Phân tích biểu đồ bằng Analyst Agent (thêm cột RSI, MACD vào df)
-                    analysis = analyst.analyze(symbol, df, df_htf, current_rsi_thresh)
+                    analysis = analyst.analyze(
+                        symbol,
+                        df,
+                        df_htf,
+                        current_rsi_thresh,
+                        market_regime=regime_snapshot,
+                    )
                     signal = analysis['signal']
+                    raw_signal = str(analysis.get('raw_signal') or signal or 'HOLD').upper()
+
+                    def record_shadow_candidate(reason, expected_value=None):
+                        """Measure a blocked directional signal without opening it."""
+                        if raw_signal not in {'BUY', 'SELL'}:
+                            return
+                        expected_pct = None
+                        if isinstance(expected_value, dict):
+                            expected_pct = expected_value.get('net_ev_pct')
+                        shadow_ledger.record_candidate(
+                            symbol,
+                            raw_signal,
+                            current_price,
+                            closed_candle,
+                            regime=regime,
+                            expected_value_pct=expected_pct,
+                            decision_reason=reason,
+                            evidence={
+                                'ml_prob': analysis.get('ml_prob'),
+                                'ml_confidence': analysis.get('ml_confidence'),
+                                'ml_is_reliable': analysis.get('ml_is_reliable'),
+                                'ml_regime_reliable': analysis.get('ml_regime_reliable'),
+                                'signal_quality': analysis.get('signal_quality'),
+                                'vol_ratio': analysis.get('vol_ratio'),
+                                'macro_trend': analysis.get('macro_trend'),
+                                'atr': analysis.get('atr'),
+                                'atr_sl_mult': current_atr_sl_mult,
+                                'atr_tp_mult': current_atr_tp_mult,
+                                'adaptive_risk_factor': adaptive_risk_factor,
+                            },
+                        )
+
+                    if liquidity_blocked and not has_existing_position:
+                        decision_funnel.record(
+                            'liquidity_filter',
+                            symbol,
+                            raw_signal,
+                            regime,
+                            (analysis.get('expected_value') or {}).get('net_ev_pct'),
+                            f'{liquidity_reason}; shadow-only analysis, entry remains blocked.',
+                        )
+                        record_shadow_candidate('liquidity_filter', analysis.get('expected_value'))
+                        return
+
+                    if signal == 'HOLD':
+                        decision_funnel.record(
+                            analysis.get('rejection_reason', 'no_signal'),
+                            symbol,
+                            analysis.get('raw_signal', 'HOLD'),
+                            regime,
+                            (analysis.get('expected_value') or {}).get('net_ev_pct'),
+                            analysis.get('approval_reason'),
+                        )
+                        record_shadow_candidate(
+                            analysis.get('rejection_reason') or 'filtered_before_entry',
+                            analysis.get('expected_value'),
+                        )
                     atr = _finite_number(analysis['atr'], 0.0)
                     ml_prob = analysis['ml_prob']
                     if atr <= 0:
                         signal = 'HOLD'
+                        decision_funnel.record(
+                            'atr_unavailable',
+                            symbol,
+                            analysis.get('raw_signal', 'HOLD'),
+                            regime,
+                            None,
+                            'ATR chưa hợp lệ nên không mở lệnh mới.',
+                        )
+                        record_shadow_candidate('atr_unavailable')
                         logging.warning("Skipping new %s entries because ATR is unavailable.", symbol)
+                    if signal in {'BUY', 'SELL'}:
+                        analysis['expected_value'] = calculate_expected_value(
+                            signal,
+                            current_price,
+                            atr,
+                            current_atr_sl_mult,
+                            current_atr_tp_mult,
+                            ml_prob,
+                        )
                 
                     # ĐỌC RSI sau khi analyze() đã tính — tránh BUG-03 (RSI luôn = 50)
-                    rsi_value = df.iloc[-1].get('RSI', 50) if 'RSI' in df.columns else 50
+                    rsi_value = df.iloc[-2].get('RSI', 50) if 'RSI' in df.columns else 50
+                    with positions_lock:
+                        hold_active_count = len(active_positions) + len(pending_entries)
+                    hold_state = risk_manager.get_dqn_state(
+                        sentiment_score,
+                        analysis['macro_trend'],
+                        rsi_value,
+                        hold_active_count,
+                        ml_prob,
+                        analysis.get('ml_confidence', 0.0),
+                        regime,
+                            analysis.get('memory_penalty', 0.0),
+                    )
+                    risk_manager.process_deferred_holds(symbol, df, hold_state)
+                    if signal == 'HOLD' and analysis.get('raw_signal') in {'BUY', 'SELL'}:
+                        risk_manager.record_deferred_hold(
+                            symbol,
+                            df,
+                            analysis['raw_signal'],
+                            hold_state,
+                            analysis.get('approval_reason', 'filtered by local analysis'),
+                        )
                 
+                    # Read the daily PnL before taking positions_lock.  The PnL
+                    # file has its own lock; acquiring it while holding the
+                    # position lock can deadlock a concurrent state reader.
+                    daily_pnl_for_management = get_daily_pnl()
+                    deferred_daily_pnl = 0.0
+
                     # CRIT-03 FIX: Bảo vệ toàn bộ logic đọc/ghi active_positions bằng lock
                     # list() để tránh RuntimeError khi iterate + delete đồng thời
                     with positions_lock:
@@ -1061,7 +1805,11 @@ def run_bot():
                             pos_type = pos.get('type', 'LONG')
                             avg_price = pos['average_price']
                             if pos_market == 'FUTURE':
-                                position_leverage = _position_leverage(pos, futures_leverage)
+                                position_leverage = _position_leverage(
+                                    pos,
+                                    futures_leverage,
+                                    EFFECTIVE_MAX_LEVERAGE if PAPER_TRADING else MAX_LEVERAGE,
+                                )
                             else:
                                 position_leverage = 1
 
@@ -1078,9 +1826,11 @@ def run_bot():
 
                                 # SMART DCA LONG
                                 if (
-                                    _can_dca_position(pos, current_price, 'LONG')
+                                    DCA_ENABLED
+                                    and not risk_halt_entries
+                                    and _can_dca_position(pos, current_price, 'LONG')
                                     and atr > 0
-                                    and get_daily_pnl() > -MAX_DAILY_LOSS
+                                    and daily_pnl_for_management > -MAX_DAILY_LOSS
                                 ):
                                     dca_step = pos['dca_steps'] + 1
                                     kelly_f = pos.get('kelly_factor', 1.0)
@@ -1155,13 +1905,11 @@ def run_bot():
                                             scale_profit_usdt, scale_profit_pct,
                                             mode='paper' if PAPER_TRADING else 'live',
                                             event='scale_out',
+                                            regime=regime,
                                         )
                                         
                                         # HFT FIX: Cập nhật PNL, Kelly và DQN cho lệnh Scale-out
-                                        update_daily_pnl(scale_profit_usdt)
-                                        risk_manager.record_trade_result(scale_profit_usdt > 0)
-                                        state_array = _position_dqn_state(pos, risk_manager, sentiment_score, analysis['macro_trend'], rsi_value, len(active_positions))
-                                        risk_manager.update_dqn_reward(state_array, 'BUY', scale_profit_pct * 100)
+                                        deferred_daily_pnl += scale_profit_usdt
                                         
                                         _reduce_local_position(pos, filled_scale_amount)
                                         tolerance = max(1e-12, scale_amount * 1e-8)
@@ -1226,16 +1974,19 @@ def run_bot():
                                         )
                                         logging.info(msg)
                                         is_win = realized_profit_usdt > 0
-                                        risk_manager.record_trade_result(is_win)
+                                        if fully_closed:
+                                            risk_manager.record_trade_result(is_win)
                                         perf_tracker.record_trade(
                                             symbol, 'LONG', avg_price, close_exit_price,
                                             realized_profit_usdt, realized_profit_pct,
                                             mode='paper' if PAPER_TRADING else 'live',
                                             event='close' if fully_closed else 'scale_out',
+                                            regime=regime,
                                         )
-                                        state_array = _position_dqn_state(pos, risk_manager, sentiment_score, analysis['macro_trend'], rsi_value, len(active_positions))
-                                        q_reward = realized_profit_pct * 100
-                                        risk_manager.update_dqn_reward(state_array, 'BUY', q_reward)
+                                        if fully_closed:
+                                            state_array = _position_dqn_state(pos, risk_manager, sentiment_score, analysis['macro_trend'], rsi_value, len(active_positions))
+                                            q_reward = realized_profit_pct * 100
+                                            risk_manager.update_dqn_reward(state_array, 'BUY', q_reward)
                                         if fully_closed and realized_profit_usdt < 0:
                                             rsi = df.iloc[-1].get('RSI', 50)
                                             macd_line = df.iloc[-1].get('MACD_line', 0)
@@ -1246,7 +1997,7 @@ def run_bot():
                                             )
                                             cooldown_until[symbol] = time.time() + COOLDOWN_SECONDS
                                             logging.info(f"⏸️ [COOLDOWN] {symbol} nghỉ ngơi {COOLDOWN_SECONDS//60} phút sau khi bị stoploss.")
-                                        update_daily_pnl(realized_profit_usdt)
+                                        deferred_daily_pnl += realized_profit_usdt
                                         if fully_closed:
                                             keys_to_remove.append(pos_key)
                                         else:
@@ -1273,9 +2024,11 @@ def run_bot():
 
                                 # SMART DCA SHORT
                                 if (
-                                    _can_dca_position(pos, current_price, 'SHORT')
+                                    DCA_ENABLED
+                                    and not risk_halt_entries
+                                    and _can_dca_position(pos, current_price, 'SHORT')
                                     and atr > 0
-                                    and get_daily_pnl() > -MAX_DAILY_LOSS
+                                    and daily_pnl_for_management > -MAX_DAILY_LOSS
                                 ):
                                     dca_step = pos['dca_steps'] + 1
                                     kelly_f = pos.get('kelly_factor', 1.0)
@@ -1347,13 +2100,11 @@ def run_bot():
                                             scale_profit_usdt, scale_profit_pct,
                                             mode='paper' if PAPER_TRADING else 'live',
                                             event='scale_out',
+                                            regime=regime,
                                         )
                                         
                                         # HFT FIX: Cập nhật PNL, Kelly và DQN cho lệnh Scale-out
-                                        update_daily_pnl(scale_profit_usdt)
-                                        risk_manager.record_trade_result(scale_profit_usdt > 0)
-                                        state_array = _position_dqn_state(pos, risk_manager, sentiment_score, analysis['macro_trend'], rsi_value, len(active_positions))
-                                        risk_manager.update_dqn_reward(state_array, 'SELL', scale_profit_pct * 100)
+                                        deferred_daily_pnl += scale_profit_usdt
                                         
                                         _reduce_local_position(pos, filled_scale_amount)
                                         tolerance = max(1e-12, scale_amount * 1e-8)
@@ -1417,16 +2168,19 @@ def run_bot():
                                         )
                                         logging.info(msg)
                                         is_win = realized_profit_usdt > 0
-                                        risk_manager.record_trade_result(is_win)
+                                        if fully_closed:
+                                            risk_manager.record_trade_result(is_win)
                                         perf_tracker.record_trade(
                                             symbol, 'SHORT', avg_price, close_exit_price,
                                             realized_profit_usdt, realized_profit_pct,
                                             mode='paper' if PAPER_TRADING else 'live',
                                             event='close' if fully_closed else 'scale_out',
+                                            regime=regime,
                                         )
-                                        state_array = _position_dqn_state(pos, risk_manager, sentiment_score, analysis['macro_trend'], rsi_value, len(active_positions))
-                                        q_reward = realized_profit_pct * 100
-                                        risk_manager.update_dqn_reward(state_array, 'SELL', q_reward)
+                                        if fully_closed:
+                                            state_array = _position_dqn_state(pos, risk_manager, sentiment_score, analysis['macro_trend'], rsi_value, len(active_positions))
+                                            q_reward = realized_profit_pct * 100
+                                            risk_manager.update_dqn_reward(state_array, 'SELL', q_reward)
                                         if fully_closed and realized_profit_usdt < 0:
                                             rsi = df.iloc[-1].get('RSI', 50)
                                             macd_line = df.iloc[-1].get('MACD_line', 0)
@@ -1437,7 +2191,7 @@ def run_bot():
                                             )
                                             cooldown_until[symbol] = time.time() + COOLDOWN_SECONDS
                                             logging.info(f"⏸️ [COOLDOWN] {symbol} nghỉ ngơi {COOLDOWN_SECONDS//60} phút sau khi bị stoploss.")
-                                        update_daily_pnl(realized_profit_usdt)
+                                        deferred_daily_pnl += realized_profit_usdt
                                         if fully_closed:
                                             keys_to_remove.append(pos_key)
                                         else:
@@ -1454,8 +2208,9 @@ def run_bot():
 
 
 
-
-                            
+                    # PnL persistence is deliberately outside positions_lock.
+                    if deferred_daily_pnl:
+                        update_daily_pnl(deferred_daily_pnl)
 
                     with positions_lock:
                         if keys_to_remove:
@@ -1490,22 +2245,73 @@ def run_bot():
                     elif symbol in cooldown_until:
                         del cooldown_until[symbol]  # Hết cooldown, xóa để cho vào lệnh mới
                 
-                    if (can_open_spot or can_open_future) and get_daily_pnl() > -MAX_DAILY_LOSS:
+                    if risk_halt_entries and signal in {'BUY', 'SELL'}:
+                        decision_funnel.record(
+                            'risk_halt_entries',
+                            symbol,
+                            signal,
+                            regime,
+                            (analysis.get('expected_value') or {}).get('net_ev_pct'),
+                            'Đã chạm giới hạn lỗ/ drawdown; chỉ quản lý vị thế cũ.',
+                        )
+                        record_shadow_candidate('risk_halt_entries', analysis.get('expected_value'))
+
+                    if signal in {'BUY', 'SELL'} and not (can_open_spot or can_open_future):
+                        record_shadow_candidate('position_slot_unavailable', analysis.get('expected_value'))
+                    elif signal in {'BUY', 'SELL'} and not liquidity_ok:
+                        record_shadow_candidate('liquidity_filter', analysis.get('expected_value'))
+
+                    if (can_open_spot or can_open_future) and liquidity_ok and not risk_halt_entries:
                     
                         if signal == 'BUY':
                             ex_check = exchange_future if can_open_future else exchange_spot
-                            is_safe, kelly_factor, risk_reason = risk_manager.assess_risk(ex_check, symbol, signal, ml_prob, sentiment_score, is_extreme_fud, risk_positions, analysis['macro_trend'], rsi_value, regime)
+                            is_safe, kelly_factor, risk_reason = risk_manager.assess_risk(
+                                ex_check,
+                                symbol,
+                                signal,
+                                ml_prob,
+                                sentiment_score,
+                                is_extreme_fud,
+                                risk_positions,
+                                analysis['macro_trend'],
+                                rsi_value,
+                                regime,
+                                analysis.get('memory_penalty', 0.0),
+                                analysis.get('ml_confidence', 0.0),
+                                analysis.get('expected_value'),
+                            )
                         
                             if not is_safe:
+                                risk_gate = _risk_gate_reason(risk_reason)
+                                decision_funnel.record(
+                                    risk_gate,
+                                    symbol,
+                                    signal,
+                                    regime,
+                                    (analysis.get('expected_value') or {}).get('net_ev_pct'),
+                                    risk_reason,
+                                )
+                                risk_manager.record_deferred_hold(
+                                    symbol, df, signal, hold_state, risk_reason
+                                )
+                                record_shadow_candidate(risk_gate, analysis.get('expected_value'))
                                 logging.info(f"🛡️ Hủy lệnh BUY {symbol}: {risk_reason}")
                                 return  # return là đúng ở đây: thoát process_symbol để tiết kiệm tài nguyên (không có positions nào cần quản lý cho symbol này)
                             
                             if not analysis.get('is_local_approved', False):
+                                record_shadow_candidate('local_approval_gate', analysis.get('expected_value'))
                                 logging.info(f"🧭 [CỔNG CỤC BỘ TỪ CHỐI BUY] {symbol}: {analysis.get('approval_reason', 'Không đạt điều kiện nội bộ')}")
                                 return  # return đúng ở đây (positions đã được xử lý, chỉ bỏ qua mở mới)
 
                             entry_dqn_state = risk_manager.get_dqn_state(
-                                sentiment_score, analysis['macro_trend'], rsi_value, len(risk_positions)
+                                sentiment_score,
+                                analysis['macro_trend'],
+                                rsi_value,
+                                len(risk_positions),
+                                ml_prob,
+                                analysis.get('ml_confidence', 0.0),
+                                regime,
+                                analysis.get('memory_penalty', 0.0),
                             )
                             
                             # MỞ LỆNH SPOT
@@ -1514,7 +2320,7 @@ def run_bot():
                                 if not reserved:
                                     logging.info(f"🛡️ Hủy lệnh BUY {symbol}: {reserve_reason}")
                                     return
-                                dynamic_trade_amount = balance_spot * RISK_PER_TRADE_PCT * kelly_factor * adaptive_risk_factor
+                                dynamic_trade_amount = bounded_trade_margin(balance_spot, kelly_factor)
                                 amount_coin = dynamic_trade_amount / current_price
                                 try:
                                     success = executioner.execute_twap_order(exchange_spot, symbol, 'buy', amount_coin, 'spot', chunks=1)
@@ -1533,6 +2339,7 @@ def run_bot():
                                             'sl_price': sl_price, 'tp_price': tp_price,
                                             'total_amount_usdt': dynamic_trade_amount, 'total_amount_coin': amount_coin,
                                             'dca_steps': 0, 'scaled_out': False,
+                                            'exchange_symbol': resolve_exchange_symbol(exchange_spot, symbol) or symbol,
                                             'real_order': not PAPER_TRADING and _has_exchange_credentials(exchange_spot),
                                             'mode': 'paper' if PAPER_TRADING else 'live',
                                             'kelly_factor': kelly_factor, 'adaptive_risk_factor': adaptive_risk_factor,
@@ -1547,7 +2354,7 @@ def run_bot():
                                 if not reserved:
                                     logging.info(f"🛡️ Hủy lệnh BUY {symbol}: {reserve_reason}")
                                     return
-                                dynamic_trade_amount = balance_future * RISK_PER_TRADE_PCT * kelly_factor * adaptive_risk_factor
+                                dynamic_trade_amount = bounded_trade_margin(balance_future, kelly_factor)
                                 amount_coin = (dynamic_trade_amount * futures_leverage) / current_price
                                 try:
                                     success = executioner.execute_twap_order(exchange_future, symbol, 'buy', amount_coin, 'future', chunks=1)
@@ -1566,6 +2373,7 @@ def run_bot():
                                             'sl_price': sl_price, 'tp_price': tp_price,
                                             'total_amount_usdt': dynamic_trade_amount, 'total_amount_coin': amount_coin,
                                             'dca_steps': 0, 'scaled_out': False,
+                                            'exchange_symbol': resolve_exchange_symbol(exchange_future, symbol) or symbol,
                                             'real_order': not PAPER_TRADING and _has_exchange_credentials(exchange_future),
                                             'mode': 'paper' if PAPER_TRADING else 'live',
                                             'kelly_factor': kelly_factor, 'adaptive_risk_factor': adaptive_risk_factor,
@@ -1575,25 +2383,59 @@ def run_bot():
                                 finally:
                                     release_entry(future_key)
                         elif signal == 'SELL' and can_open_future:
-                            is_safe, kelly_factor, risk_reason = risk_manager.assess_risk(exchange_future, symbol, signal, ml_prob, sentiment_score, is_extreme_fud, risk_positions, analysis['macro_trend'], rsi_value, regime)
-                        
+                            is_safe, kelly_factor, risk_reason = risk_manager.assess_risk(
+                                exchange_future,
+                                symbol,
+                                signal,
+                                ml_prob,
+                                sentiment_score,
+                                is_extreme_fud,
+                                risk_positions,
+                                analysis['macro_trend'],
+                                rsi_value,
+                                regime,
+                                analysis.get('memory_penalty', 0.0),
+                                analysis.get('ml_confidence', 0.0),
+                                analysis.get('expected_value'),
+                            )
                             if not is_safe:
+                                risk_gate = _risk_gate_reason(risk_reason)
+                                decision_funnel.record(
+                                    risk_gate,
+                                    symbol,
+                                    signal,
+                                    regime,
+                                    (analysis.get('expected_value') or {}).get('net_ev_pct'),
+                                    risk_reason,
+                                )
+                                risk_manager.record_deferred_hold(
+                                    symbol, df, signal, hold_state, risk_reason
+                                )
+                                record_shadow_candidate(risk_gate, analysis.get('expected_value'))
                                 logging.info(f"🛡️ Hủy lệnh SHORT {symbol}: {risk_reason}")
                                 return
                             
                             if not analysis.get('is_local_approved', False):
+                                record_shadow_candidate('local_approval_gate', analysis.get('expected_value'))
                                 logging.info(f"🧭 [CỔNG CỤC BỘ TỪ CHỐI SHORT] {symbol}: {analysis.get('approval_reason', 'Không đạt điều kiện nội bộ')}")
                                 return  # return đúng ở đây (positions đã được xử lý)
 
                             entry_dqn_state = risk_manager.get_dqn_state(
-                                sentiment_score, analysis['macro_trend'], rsi_value, len(risk_positions)
+                                sentiment_score,
+                                analysis['macro_trend'],
+                                rsi_value,
+                                len(risk_positions),
+                                ml_prob,
+                                analysis.get('ml_confidence', 0.0),
+                                regime,
+                                analysis.get('memory_penalty', 0.0),
                             )
                             
                             reserved, reserve_reason = reserve_entry(future_key, symbol, 'SELL')
                             if not reserved:
                                 logging.info(f"🛡️ Hủy lệnh SHORT {symbol}: {reserve_reason}")
                                 return
-                            dynamic_trade_amount = balance_future * RISK_PER_TRADE_PCT * kelly_factor * adaptive_risk_factor
+                            dynamic_trade_amount = bounded_trade_margin(balance_future, kelly_factor)
                             amount_coin = (dynamic_trade_amount * futures_leverage) / current_price
                             try:
                                 success = executioner.execute_twap_order(exchange_future, symbol, 'sell', amount_coin, 'future', chunks=1)
@@ -1612,6 +2454,7 @@ def run_bot():
                                         'sl_price': sl_price, 'tp_price': tp_price,
                                         'total_amount_usdt': dynamic_trade_amount, 'total_amount_coin': amount_coin,
                                         'dca_steps': 0, 'scaled_out': False,
+                                        'exchange_symbol': resolve_exchange_symbol(exchange_future, symbol) or symbol,
                                         'real_order': not PAPER_TRADING and _has_exchange_credentials(exchange_future),
                                         'mode': 'paper' if PAPER_TRADING else 'live',
                                         'kelly_factor': kelly_factor, 'adaptive_risk_factor': adaptive_risk_factor,
@@ -1623,18 +2466,33 @@ def run_bot():
                     
 
             # Chạy đa luồng cho các symbol
-            with ThreadPoolExecutor(max_workers=min(4, len(SYMBOLS))) as executor:
-                futures = []
-                for sym in SYMBOLS:
-                    futures.append(executor.submit(process_symbol, sym))
-                    time.sleep(0.1) # Jitter: Tránh 4 luồng xuất phát cùng 1 mili-giây
-                for future in as_completed(futures):
-                    try:
-                        future.result()
-                    except Exception as e:
-                        logging.error(f"⚠️ Lỗi khi xử lý 1 cặp coin: {e}")
-                        logging.error(traceback.format_exc())
+            if active_symbols:
+                with ThreadPoolExecutor(max_workers=min(4, len(active_symbols))) as executor:
+                    futures = []
+                    for sym in active_symbols:
+                        futures.append(executor.submit(process_symbol, sym))
+                        time.sleep(SYMBOL_SUBMISSION_JITTER_SECONDS)
+                    for future in as_completed(futures):
+                        try:
+                            future.result()
+                        except Exception as e:
+                            logging.error(f"⚠️ Lỗi khi xử lý 1 cặp coin: {e}")
+                            logging.error(traceback.format_exc())
+            else:
+                logging.warning("No supported symbols are available for the active market.")
             
+            scan_duration = time.perf_counter() - scan_started
+            runtime_metrics.record_latency(
+                'scan', scan_duration * 1000, symbol=f'{len(active_symbols)} symbols'
+            )
+            if (loop_count + 1) % 10 == 0:
+                logging.info(
+                    "[LATENCY] Scan %s symbols finished in %.2fs; next scan interval %.1fs.",
+                    len(SYMBOLS),
+                    scan_duration,
+                    SCAN_INTERVAL_SECONDS,
+                )
+
             loop_count += 1
             
             # ADAPTIVE: Snapshot equity mỗi 10 phút
@@ -1658,7 +2516,7 @@ def run_bot():
                     f"Sharpe: {perf_summary['sharpe_ratio']:.2f} | "
                     f"Streak: {perf_summary['streak']:+d}"
                 )
-            time.sleep(20)
+            time.sleep(SCAN_INTERVAL_SECONDS)
             
         except Exception as e:
             logging.error(f"⚠️ [LOI] Bot gặp sự cố: {e}")
@@ -1666,4 +2524,20 @@ def run_bot():
             time.sleep(10)
 
 if __name__ == "__main__":
-    run_bot()
+    instance_lock = ProcessInstanceLock(INSTANCE_LOCK_FILE)
+    if not instance_lock.acquire():
+        logging.error("Another main.py instance is already running; refusing duplicate startup.")
+        raise SystemExit(2)
+    try:
+        write_heartbeat(
+            HEARTBEAT_FILE,
+            {
+                'pid': os.getpid(),
+                'status': 'starting',
+                'mode': 'paper' if PAPER_TRADING else 'live',
+            },
+        )
+        run_bot()
+    finally:
+        remove_heartbeat(HEARTBEAT_FILE)
+        instance_lock.close()

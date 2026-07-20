@@ -1,37 +1,102 @@
 import logging
 import math
+
 from ta.trend import ADXIndicator
+from ta.volatility import AverageTrueRange
+
+
+def _finite(value, default=0.0):
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+def get_market_regime_snapshot(df):
+    """Return a closed-candle regime snapshot for gating and observability."""
+    base = {
+        'regime': 'UNKNOWN',
+        'direction': 'UNKNOWN',
+        'confidence': 0.0,
+        'adx': 0.0,
+        'atr_pct': 0.0,
+        'vol_ratio': 1.0,
+        'trend_slope_pct': 0.0,
+    }
+    if df is None or len(df) < 35:
+        return base
+
+    try:
+        frame = df.copy()
+        adx = ADXIndicator(
+            high=frame['high'],
+            low=frame['low'],
+            close=frame['close'],
+            window=14,
+        ).adx()
+        atr = AverageTrueRange(
+            high=frame['high'],
+            low=frame['low'],
+            close=frame['close'],
+            window=14,
+        ).average_true_range()
+        closed_index = -2
+        close = _finite(frame['close'].iloc[closed_index])
+        adx_value = _finite(adx.iloc[closed_index], math.nan)
+        atr_value = _finite(atr.iloc[closed_index], math.nan)
+        if close <= 0 or not all(math.isfinite(value) for value in (adx_value, atr_value)):
+            return base
+
+        atr_pct = atr_value / close * 100.0
+        volume_window = frame['volume'].iloc[:-1].tail(20)
+        current_volume = _finite(volume_window.iloc[-1], 0.0) if len(volume_window) else 0.0
+        average_volume = _finite(volume_window.mean(), 0.0)
+        vol_ratio = current_volume / average_volume if average_volume > 0 else 1.0
+
+        closes = frame['close'].iloc[:-1]
+        lookback_close = _finite(closes.iloc[-21], close) if len(closes) >= 21 else close
+        trend_slope_pct = (close / lookback_close - 1.0) * 100.0 if lookback_close > 0 else 0.0
+        sma_fast = _finite(closes.tail(20).mean(), close)
+        sma_slow = _finite(closes.tail(50).mean(), close)
+        if sma_fast > sma_slow * 1.001 or trend_slope_pct > 0.25:
+            direction = 'UPTREND'
+        elif sma_fast < sma_slow * 0.999 or trend_slope_pct < -0.25:
+            direction = 'DOWNTREND'
+        else:
+            direction = 'SIDEWAY'
+
+        if adx_value >= 25 and atr_pct >= 2.0:
+            regime = 'HIGH_VOLATILITY'
+        elif adx_value >= 25:
+            regime = 'TRENDING'
+        elif adx_value <= 18:
+            regime = 'MEAN_REVERTING'
+        else:
+            regime = 'TRANSITIONAL'
+
+        confidence = min(
+            1.0,
+            max(
+                0.0,
+                0.5 * min(adx_value / 35.0, 1.0)
+                + 0.5 * min(abs(trend_slope_pct) / 2.0, 1.0),
+            ),
+        )
+        return {
+            'regime': regime,
+            'direction': direction,
+            'confidence': round(confidence, 6),
+            'adx': round(adx_value, 6),
+            'atr_pct': round(atr_pct, 6),
+            'vol_ratio': round(max(0.0, vol_ratio), 6),
+            'trend_slope_pct': round(trend_slope_pct, 6),
+        }
+    except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError) as exc:
+        logging.debug("Could not calculate market regime snapshot: %s", exc)
+        return base
+
 
 def detect_market_regime(df):
-    """
-    Nhận diện chế độ thị trường (Market Regime Detection).
-    Sử dụng ADX (sức mạnh xu hướng) và ATR (biến động) để phân loại:
-    - TRENDING: Xu hướng rõ ràng (ADX > 25, Volatility vừa phải)
-    - MEAN_REVERTING: Đi ngang / Sideway (ADX < 25)
-    - HIGH_VOLATILITY: Biến động dữ dội (ADX > 25 và Volatility cực cao)
-    """
-    if len(df) < 30:
-        return 'UNKNOWN'
-        
-    try:
-        # 1. Tính ADX để đo sức mạnh xu hướng (sử dụng nến đã đóng)
-        adx_indicator = ADXIndicator(high=df['high'], low=df['low'], close=df['close'], window=14)
-        adx = float(adx_indicator.adx().iloc[-2])
-        
-        # 2. Tính Volatility (Dựa trên độ lệch chuẩn của giá so với SMA)
-        sma = df['close'].rolling(20).mean()
-        volatility = (df['close'].rolling(20).std() / sma) * 100
-        current_vol = float(volatility.iloc[-2])
-        if not math.isfinite(adx) or not math.isfinite(current_vol):
-            return 'UNKNOWN'
-        
-        # 3. Phân loại Regime
-        if adx > 25:
-            if current_vol > 1.5:  # Biến động giá > 1.5% trong khung thời gian ngắn
-                return 'HIGH_VOLATILITY'
-            return 'TRENDING'
-        else:
-            return 'MEAN_REVERTING'
-    except Exception as e:
-        logging.error(f"⚠️ Lỗi phân tích Regime: {e}")
-        return 'UNKNOWN'
+    """Backward-compatible regime label used by adaptive tuning."""
+    return get_market_regime_snapshot(df).get('regime', 'UNKNOWN')

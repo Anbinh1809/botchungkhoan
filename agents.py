@@ -1,10 +1,10 @@
 import os
 import json
+import os
 import time
 import logging
 import threading
 import math
-import os
 import tempfile
 from dataclasses import dataclass
 import strategy
@@ -12,10 +12,16 @@ from config import (  # MED-03 FIX: import để dùng trong Monte Carlo
     LIVE_TRADING_ACKNOWLEDGED,
     PAPER_TRADING,
     RISK_PER_TRADE_PCT,
-    to_binance_usdm_symbol,
+    ENTRY_MIN_EXPECTED_VALUE_PCT,
+    ENTRY_ROUND_TRIP_COST_PCT,
+    ENTRY_SLIPPAGE_PCT,
+    resolve_exchange_symbol,
 )
 from ml_model import predict_next_candle
+from memory import get_context_penalty
 from whale_tracker import get_whale_movements
+from regime import get_market_regime_snapshot
+from runtime_metrics import runtime_metrics
 
 
 def _finite_number(value, default=0.0):
@@ -24,6 +30,209 @@ def _finite_number(value, default=0.0):
     except (TypeError, ValueError):
         return default
     return number if math.isfinite(number) else default
+
+
+def calculate_expected_value(signal, entry_price, atr, atr_sl_mult, atr_tp_mult,
+                             ml_prob, cost_pct=ENTRY_ROUND_TRIP_COST_PCT,
+                             slippage_pct=ENTRY_SLIPPAGE_PCT):
+    """Estimate directional return after conservative round-trip costs."""
+    signal = str(signal or '').upper()
+    entry_price = _finite_number(entry_price, 0.0)
+    atr = _finite_number(atr, 0.0)
+    sl_mult = _finite_number(atr_sl_mult, 0.0)
+    tp_mult = _finite_number(atr_tp_mult, 0.0)
+    ml_prob = min(1.0, max(0.0, _finite_number(ml_prob, 0.5)))
+    if signal not in {'BUY', 'SELL'} or entry_price <= 0 or atr <= 0 or sl_mult <= 0 or tp_mult <= 0:
+        return {
+            'valid': False, 'win_probability': ml_prob, 'reward_pct': 0.0,
+            'risk_pct': 0.0, 'cost_pct': 0.0, 'net_ev_pct': -1.0,
+        }
+    win_probability = ml_prob if signal == 'BUY' else 1.0 - ml_prob
+    reward_pct = tp_mult * atr / entry_price
+    risk_pct = sl_mult * atr / entry_price
+    total_cost_pct = max(0.0, _finite_number(cost_pct)) + max(0.0, _finite_number(slippage_pct))
+    net_ev_pct = win_probability * reward_pct - (1.0 - win_probability) * risk_pct - total_cost_pct
+    return {
+        'valid': True,
+        'win_probability': round(win_probability, 6),
+        'reward_pct': round(reward_pct, 6),
+        'risk_pct': round(risk_pct, 6),
+        'cost_pct': round(total_cost_pct, 6),
+        'net_ev_pct': round(net_ev_pct, 6),
+        'minimum_ev_pct': ENTRY_MIN_EXPECTED_VALUE_PCT,
+    }
+
+
+class DeferredHoldTracker:
+    """Resolve skipped trade ideas after their future candles have closed."""
+
+    def __init__(self, path='dqn_hold_pending.json', horizon=3, cost_pct=0.004,
+                 max_pending=2000):
+        self.path = path
+        self.horizon = max(1, int(horizon))
+        self.cost_pct = max(0.0, _finite_number(cost_pct))
+        self.max_pending = max(100, int(max_pending))
+        self.pending = {}
+        self.lock = threading.RLock()
+        self._load()
+
+    @staticmethod
+    def _timestamp_key(value):
+        try:
+            return value.isoformat()
+        except AttributeError:
+            return str(value)
+
+    def _load(self):
+        if not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, 'r', encoding='utf-8') as handle:
+                payload = json.load(handle)
+            items = payload.get('pending', []) if isinstance(payload, dict) else []
+            if not isinstance(items, list):
+                return
+            for item in items[-self.max_pending:]:
+                if not isinstance(item, dict):
+                    continue
+                state = item.get('state')
+                if not isinstance(state, list) or not state:
+                    continue
+                numeric_state = [_finite_number(value, math.nan) for value in state]
+                if not all(math.isfinite(value) for value in numeric_state):
+                    continue
+                source_price = _finite_number(item.get('source_price'))
+                proposed_action = str(item.get('proposed_action', '')).upper()
+                if source_price <= 0 or proposed_action not in {'BUY', 'SELL'}:
+                    continue
+                item_id = str(item.get('id', ''))
+                if not item_id:
+                    continue
+                self.pending[item_id] = {
+                    'id': item_id,
+                    'symbol': str(item.get('symbol', '')),
+                    'source_timestamp': str(item.get('source_timestamp', '')),
+                    'source_price': source_price,
+                    'proposed_action': proposed_action,
+                    'state': numeric_state,
+                    'reason': str(item.get('reason', ''))[:200],
+                    'created_at': _finite_number(item.get('created_at'), time.time()),
+                }
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            logging.warning("Could not restore pending HOLD outcomes: %s", exc)
+
+    def _persist(self):
+        temp_path = None
+        try:
+            directory = os.path.dirname(os.path.abspath(self.path))
+            os.makedirs(directory, exist_ok=True)
+            fd, temp_path = tempfile.mkstemp(
+                dir=directory, prefix='.dqn-hold-', suffix='.json.tmp'
+            )
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                json.dump(
+                    {
+                        'schema_version': 1,
+                        'horizon': self.horizon,
+                        'cost_pct': self.cost_pct,
+                        'pending': list(self.pending.values()),
+                    },
+                    handle,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, self.path)
+        except (OSError, TypeError, ValueError) as exc:
+            logging.warning("Could not persist pending HOLD outcomes: %s", exc)
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.remove(temp_path)
+
+    def record(self, symbol, df, proposed_action, state, reason=''):
+        proposed_action = str(proposed_action or '').upper()
+        if proposed_action not in {'BUY', 'SELL'} or len(df) < 2 or 'timestamp' not in df:
+            return False
+        try:
+            source = df.iloc[-2]
+            source_timestamp = self._timestamp_key(source['timestamp'])
+            source_price = float(source['close'])
+            numeric_state = [_finite_number(value, math.nan) for value in state]
+        except (IndexError, KeyError, TypeError, ValueError):
+            return False
+        if source_price <= 0 or not math.isfinite(source_price):
+            return False
+        if not numeric_state or not all(math.isfinite(value) for value in numeric_state):
+            return False
+        item_id = f"{symbol}|{source_timestamp}|{proposed_action}"
+        with self.lock:
+            if item_id in self.pending:
+                return False
+            self.pending[item_id] = {
+                'id': item_id,
+                'symbol': str(symbol),
+                'source_timestamp': source_timestamp,
+                'source_price': source_price,
+                'proposed_action': proposed_action,
+                'state': numeric_state,
+                'reason': str(reason or '')[:200],
+                'created_at': time.time(),
+            }
+            while len(self.pending) > self.max_pending:
+                oldest_id = min(
+                    self.pending,
+                    key=lambda key: self.pending[key].get('created_at', 0),
+                )
+                self.pending.pop(oldest_id, None)
+            self._persist()
+        return True
+
+    def evaluate(self, symbol, df, next_state):
+        """Return resolved HOLD rewards using closed candles only."""
+        if len(df) < self.horizon + 2 or 'timestamp' not in df:
+            return []
+        closed_limit = len(df) - 2
+        timestamp_positions = {
+            self._timestamp_key(df.iloc[index]['timestamp']): index
+            for index in range(closed_limit + 1)
+        }
+        numeric_next_state = [_finite_number(value, math.nan) for value in next_state]
+        if not numeric_next_state or not all(math.isfinite(value) for value in numeric_next_state):
+            return []
+
+        resolved = []
+        changed = False
+        with self.lock:
+            for item_id, item in list(self.pending.items()):
+                if item.get('symbol') != str(symbol):
+                    continue
+                source_position = timestamp_positions.get(item.get('source_timestamp'))
+                if source_position is None or source_position + self.horizon > closed_limit:
+                    continue
+                target = df.iloc[source_position + self.horizon]
+                target_price = _finite_number(target.get('close'))
+                source_price = _finite_number(item.get('source_price'))
+                if source_price <= 0 or target_price <= 0:
+                    continue
+                direction = 1.0 if item['proposed_action'] == 'BUY' else -1.0
+                missed_net_return = (
+                    direction * (target_price - source_price) / source_price
+                    - self.cost_pct
+                )
+                resolved.append({
+                    'state': item['state'],
+                    'next_state': numeric_next_state,
+                    'reward': max(-5.0, min(5.0, -missed_net_return * 100.0)),
+                    'proposed_action': item['proposed_action'],
+                    'source_timestamp': item['source_timestamp'],
+                    'target_timestamp': self._timestamp_key(target['timestamp']),
+                })
+                self.pending.pop(item_id, None)
+                changed = True
+            if changed:
+                self._persist()
+        return resolved
 
 
 def _approve_local_signal(signal, macro_trend, ml_prob, ml_confidence, ml_is_reliable,
@@ -71,8 +280,13 @@ def _exchange_market_symbol(exchange, symbol):
     """Use CCXT's explicit USD-M contract notation for Futures-only calls."""
     options = getattr(exchange, "options", {})
     default_type = str(options.get("defaultType", "")).lower() if isinstance(options, dict) else ""
-    if default_type in {"future", "futures", "swap"}:
-        return to_binance_usdm_symbol(symbol)
+    markets = getattr(exchange, "markets", {})
+    has_usdm_market = isinstance(markets, dict) and any(
+        isinstance(market_symbol, str) and ":USDT" in market_symbol
+        for market_symbol in markets
+    )
+    if default_type in {"future", "futures", "swap"} or has_usdm_market:
+        return resolve_exchange_symbol(exchange, symbol)
     return symbol
 
 
@@ -154,30 +368,83 @@ class AnalystAgent:
     def __init__(self):
         pass
         
-    def analyze(self, symbol, df, df_htf, current_rsi_thresh):
+    def analyze(self, symbol, df, df_htf, current_rsi_thresh, market_regime=None):
         # Kiểm tra vĩ mô chuẩn xác trên khung HTF (1H/4H) thay vì LTF
         macro_trend = strategy.check_macro_trend(df_htf.copy()) if df_htf is not None else strategy.check_macro_trend(df.copy())
         
         # Dự đoán Machine Learning (trả về dict với prob, confidence, accuracy)
         ml_result = predict_next_candle(symbol, df)
         ml_prob = ml_result['prob']
-        ml_confidence = ml_result.get('confidence', 0.5)
-        ml_is_reliable = ml_result.get('is_reliable', True)
+        ml_raw_prob = ml_result.get('raw_prob', ml_prob)
+        ml_confidence = ml_result.get('confidence', 0.0)
+        # Missing reliability evidence must fail closed.  A malformed or
+        # partial ML provider result must never become an approval by default.
+        ml_is_reliable = ml_result.get('is_reliable', False)
+        ml_regime_reliable = ml_result.get('regime_reliable', False)
         
         # Phân tích kỹ thuật (TA) trên khung LTF (hiện tại)
         result = strategy.check_buy_sell_signals(df, rsi_thresh=current_rsi_thresh)
         signal = result['signal']
+        raw_signal = signal
+        rejection_reason = None
+        approval_reason = "Chưa có tín hiệu vào lệnh."
         atr = result['atr']
         signal_quality = result.get('quality', 'LOW')
         vol_ratio = result.get('vol_ratio', 1.0)
+        regime_snapshot = (
+            market_regime if isinstance(market_regime, dict)
+            else get_market_regime_snapshot(df)
+        )
+        regime = str(regime_snapshot.get('regime', 'UNKNOWN')).upper()
+        expected_value = calculate_expected_value(
+            signal,
+            df.iloc[-2].get('close', 0) if len(df) >= 2 else 0,
+            atr,
+            1.5,
+            3.0,
+            ml_prob,
+        )
+        try:
+            last_closed = df.iloc[-2]
+            memory_context = get_context_penalty(
+                symbol,
+                last_closed.get('RSI', 50),
+                last_closed.get('MACD_line', 0),
+                last_closed.get('MACD_signal', 0),
+            )
+        except (IndexError, AttributeError, TypeError, ValueError):
+            memory_context = {'penalty': 0.0, 'matches': 0, 'symbol': symbol}
         
         # MACRO TREND FILTER: Chặn vào lệnh ngược xu hướng lớn (MTF)
         if signal == 'BUY' and macro_trend == 'DOWNTREND':
             logging.info(f"📉 [MTF FILTER] Hủy BUY {symbol}: Khung 1H đang DOWNTREND")
             signal = 'HOLD'
+            rejection_reason = 'macro_filter'
+            approval_reason = 'Khung 1H đang giảm, ngược với tín hiệu BUY.'
         elif signal == 'SELL' and macro_trend == 'UPTREND':
             logging.info(f"📈 [MTF FILTER] Hủy SELL {symbol}: Khung 1H đang UPTREND")
             signal = 'HOLD'
+            rejection_reason = 'macro_filter'
+            approval_reason = 'Khung 1H đang tăng, ngược với tín hiệu SELL.'
+
+        # This strategy is trend-following. In a mean-reverting regime, its
+        # breakout triggers are more likely to be whipsaws than edge.
+        if signal != 'HOLD' and regime == 'MEAN_REVERTING':
+            logging.info("[REGIME FILTER] Skip %s %s: market is mean-reverting.", symbol, signal)
+            signal = 'HOLD'
+            rejection_reason = 'regime_filter'
+            approval_reason = 'Thị trường đang đi ngang; chiến lược bám xu hướng tạm thời không vào lệnh.'
+        elif signal != 'HOLD' and regime == 'HIGH_VOLATILITY' and signal_quality != 'HIGH':
+            logging.info("[REGIME FILTER] Skip %s %s: high volatility needs a HIGH-quality setup.", symbol, signal)
+            signal = 'HOLD'
+            rejection_reason = 'regime_filter'
+            approval_reason = 'Biến động mạnh nhưng chất lượng tín hiệu chưa đủ cao.'
+
+        if signal != 'HOLD' and not ml_regime_reliable:
+            logging.info("[ML REGIME GATING] Skip %s %s: insufficient evidence in %s.", symbol, signal, regime)
+            signal = 'HOLD'
+            rejection_reason = 'ml_regime_unreliable'
+            approval_reason = f'ML chưa đủ mẫu để tin cậy trong regime {regime}.'
         
         # ML CONFIDENCE FILTER (ML GATING)
         # Nếu ML dự đoán xác suất ngược lại với lệnh, chặn lệnh ngay lập tức!
@@ -185,18 +452,23 @@ class AnalystAgent:
         if signal == 'BUY' and ml_prob < 0.55:
             logging.info(f"🧠 [ML GATING] Hủy BUY {symbol}: ML dự đoán khả năng tăng chỉ {ml_prob*100:.1f}%")
             signal = 'HOLD'
+            rejection_reason = 'ml_gate'
+            approval_reason = f'ML chưa đồng thuận với BUY (xác suất tăng {ml_prob*100:.1f}%).'
         elif signal == 'SELL' and ml_prob > 0.45:
             logging.info(f"🧠 [ML GATING] Hủy SELL {symbol}: ML dự đoán khả năng giảm quá thấp (Tăng {ml_prob*100:.1f}%)")
             signal = 'HOLD'
+            rejection_reason = 'ml_gate'
+            approval_reason = f'ML chưa đồng thuận với SELL (xác suất giảm {(1.0 - ml_prob)*100:.1f}%).'
             
         if signal != 'HOLD' and not ml_is_reliable:
-            logging.info(f"⚠️ [ML WARNING] ML accuracy thấp, nhưng ML vẫn đồng thuận đánh lệnh {symbol}.")
+            logging.info(f"⚠️ [ML GATING] ML accuracy thấp; chặn tín hiệu {signal} cho {symbol}.")
             signal = 'HOLD'
+            rejection_reason = 'ml_unreliable'
+            approval_reason = 'Độ tin cậy ML hiện chưa đạt ngưỡng an toàn.'
 
         # Final approval is deterministic: no external AI provider can block or
         # approve an order. The same local evidence remains auditable in logs.
         is_local_approved = False
-        approval_reason = "Chưa có tín hiệu vào lệnh."
         if signal != 'HOLD':
             is_local_approved, approval_reason = _approve_local_signal(
                 signal,
@@ -209,17 +481,32 @@ class AnalystAgent:
             )
             if not is_local_approved:
                 signal = 'HOLD'
+                rejection_reason = 'local_gate'
                 approval_reason = f"Cổng cục bộ từ chối: {approval_reason}"
 
         return {
             'signal': signal,
+            'raw_signal': raw_signal,
+            'rejection_reason': rejection_reason or ('no_signal' if raw_signal == 'HOLD' else None),
             'macro_trend': macro_trend,
             'ml_prob': ml_prob,
+            'ml_raw_prob': ml_raw_prob,
             'ml_confidence': ml_confidence,
             'ml_is_reliable': ml_is_reliable,
+            'ml_regime_reliable': ml_regime_reliable,
+            'ml_regime_samples': ml_result.get('regime_samples', 0),
+            'ml_calibration_strength': ml_result.get('calibration_strength', 0.0),
             'atr': atr,
             'signal_quality': signal_quality,
             'vol_ratio': vol_ratio,
+            'memory_penalty': memory_context.get('penalty', 0.0),
+            'memory_matches': memory_context.get('matches', 0),
+            'regime': regime,
+            'regime_snapshot': regime_snapshot,
+            # A HOLD produced without an original directional setup has no
+            # meaningful EV.  Do not expose calculate_expected_value()'s
+            # invalid sentinel (-1.0) as a fake -100% opportunity.
+            'expected_value': expected_value if raw_signal in {'BUY', 'SELL'} else None,
             'is_local_approved': is_local_approved,
             'approval_reason': approval_reason,
             'decision_policy': 'local_rules_ml_risk',
@@ -233,7 +520,7 @@ class RiskManagerAgent:
         self._history_lock = threading.Lock()
         try:
             from dqn_agent import DQNAgent
-            self.dqn = DQNAgent(state_dim=5, action_dim=3)
+            self.dqn = DQNAgent(state_dim=9, action_dim=3)
             self.dqn_lock = threading.Lock()
         except ImportError:
             logging.warning("Không tìm thấy dqn_agent.py. Bot sẽ không dùng DQN.")
@@ -241,6 +528,7 @@ class RiskManagerAgent:
             self.dqn_lock = None
         self.consecutive_wins = 0
         self.consecutive_losses = 0
+        self.streak_date = None
         self.trade_history_file = 'trade_history.json'
         self._load_trade_history()
         
@@ -253,17 +541,61 @@ class RiskManagerAgent:
         # API Caching
         self.api_cache = {}
         self.CACHE_TTL = 60
+        self.hold_tracker = DeferredHoldTracker()
+        self.correlation_return_cache = {}
+        self.correlation_cache_lock = threading.RLock()
+        self.CORRELATION_CACHE_TTL = 300
+        self.CORRELATION_THRESHOLD = 0.82
         
     def _load_trade_history(self):
+        should_persist = False
         try:
             if os.path.exists(self.trade_history_file):
                 with open(self.trade_history_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                     if isinstance(data, dict):
-                        self.consecutive_wins = max(0, int(_finite_number(data.get('consecutive_wins'))))
-                        self.consecutive_losses = max(0, int(_finite_number(data.get('consecutive_losses'))))
-        except Exception as e:
+                        today = time.strftime('%Y-%m-%d')
+                        history_date = data.get('streak_date')
+                        if not isinstance(history_date, str) or len(history_date) != 10:
+                            # Older files did not persist the streak date. Their
+                            # mtime is the safest available indication of age.
+                            history_date = time.strftime(
+                                '%Y-%m-%d',
+                                time.localtime(os.path.getmtime(self.trade_history_file)),
+                            )
+                        self.streak_date = today
+                        if history_date == today:
+                            self.consecutive_wins = max(
+                                0, int(_finite_number(data.get('consecutive_wins')))
+                            )
+                            self.consecutive_losses = max(
+                                0, int(_finite_number(data.get('consecutive_losses')))
+                            )
+                        else:
+                            # Reset only the adaptive streak; trade history and
+                            # daily loss/drawdown guards remain intact.
+                            self.consecutive_wins = 0
+                            self.consecutive_losses = 0
+                            should_persist = True
+                        if data.get('streak_date') != self.streak_date:
+                            should_persist = True
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as e:
             logging.error(f"Lỗi đọc trade history: {e}")
+        if should_persist:
+            self._save_trade_history()
+
+    def reset_streak_if_new_day(self, current_date=None):
+        """Reset only the adaptive win/loss streak when the local day changes."""
+        current_date = current_date or time.strftime('%Y-%m-%d')
+        if self.streak_date == current_date:
+            return False
+        with self._history_lock:
+            self.streak_date = current_date
+            self.consecutive_wins = 0
+            self.consecutive_losses = 0
+        self._save_trade_history()
+        logging.info("[RISK GUARD] Daily win/loss streak reset for %s.", current_date)
+        return True
 
     def _save_trade_history(self):
         temp_path = None
@@ -278,6 +610,7 @@ class RiskManagerAgent:
                     json.dump({
                         'consecutive_wins': self.consecutive_wins,
                         'consecutive_losses': self.consecutive_losses,
+                        'streak_date': self.streak_date or time.strftime('%Y-%m-%d'),
                     }, f, allow_nan=False)
                 os.replace(temp_path, self.trade_history_file)
         except (OSError, TypeError, ValueError) as e:
@@ -296,23 +629,92 @@ class RiskManagerAgent:
             self.consecutive_wins = 0
         self._save_trade_history()
         
-    def get_dqn_state(self, sentiment_score, macro_trend, rsi_value, active_positions_count):
+    def get_dqn_state(
+        self,
+        sentiment_score,
+        macro_trend,
+        rsi_value,
+        active_positions_count,
+        ml_prob=0.5,
+        ml_confidence=0.0,
+        regime='UNKNOWN',
+        memory_penalty=0.0,
+    ):
         mt = 1.0 if macro_trend == 'UPTREND' else (-1.0 if macro_trend == 'DOWNTREND' else 0.0)
         sentiment = min(100.0, max(0.0, _finite_number(sentiment_score, 50.0))) / 100.0
         rsi = min(100.0, max(0.0, _finite_number(rsi_value, 50.0))) / 100.0
         active_count = max(0.0, _finite_number(active_positions_count)) / 5.0
-        return [sentiment, mt, rsi, active_count, min(self.consecutive_wins/5.0, 1.0)]
+        regime_code = {
+            'TRENDING': 1.0,
+            'MEAN_REVERTING': -1.0,
+            'HIGH_VOLATILITY': 0.5,
+        }.get(str(regime).upper(), 0.0)
+        return [
+            sentiment,
+            mt,
+            rsi,
+            active_count,
+            min(self.consecutive_wins / 5.0, 1.0),
+            min(1.0, max(0.0, _finite_number(ml_prob, 0.5))),
+            min(1.0, max(0.0, _finite_number(ml_confidence))),
+            min(0.25, max(0.0, _finite_number(memory_penalty))),
+            regime_code,
+        ]
         
-    def update_dqn_reward(self, state, action_str, reward):
+    def update_dqn_reward(self, state, action_str, reward, next_state=None):
         if not self.dqn or not self.dqn_lock:
             return
-        action_idx = {'BUY': 1, 'SELL': 2}.get(str(action_str).upper())
-        if action_idx is None or not math.isfinite(_finite_number(reward, math.nan)):
+        action_idx = {'HOLD': 0, 'BUY': 1, 'SELL': 2}.get(str(action_str).upper())
+        reward = _finite_number(reward, math.nan)
+        if action_idx is None or not math.isfinite(reward):
             return
+        reward = max(-5.0, min(5.0, reward))
+        next_state = state if next_state is None else next_state
         # Terminal state cho trade này
         with self.dqn_lock:
-            if self.dqn.remember(state, action_idx, reward, state, done=True):
+            if self.dqn.remember(state, action_idx, reward, next_state, done=True):
                 self.dqn.train()
+
+    def process_deferred_holds(self, symbol, df, next_state):
+        """Feed matured shadow outcomes into the durable DQN replay.
+
+        The executed action was HOLD, so that reward remains the primary
+        learning target.  The opposite reward is also a counterfactual label
+        for the filtered BUY/SELL idea.  It accelerates directional learning
+        without creating a position or contaminating Paper performance.
+        """
+        if not self.dqn:
+            return 0
+        resolved = self.hold_tracker.evaluate(symbol, df, next_state)
+        for outcome in resolved:
+            hold_reward = _finite_number(outcome.get('reward'), math.nan)
+            self.update_dqn_reward(
+                outcome['state'],
+                'HOLD',
+                hold_reward,
+                outcome['next_state'],
+            )
+            proposed_action = str(outcome.get('proposed_action', '')).upper()
+            if proposed_action in {'BUY', 'SELL'} and math.isfinite(hold_reward):
+                self.update_dqn_reward(
+                    outcome['state'],
+                    proposed_action,
+                    max(-5.0, min(5.0, -hold_reward)),
+                    outcome['next_state'],
+                )
+        if resolved:
+            logging.info(
+                "[DQN HOLD] Resolved %d deferred decisions for %s.",
+                len(resolved),
+                symbol,
+            )
+        return len(resolved)
+
+    def record_deferred_hold(self, symbol, df, proposed_action, state, reason=''):
+        """Remember an actionable idea that a safety layer chose to skip."""
+        if not self.dqn:
+            return False
+        return self.hold_tracker.record(symbol, df, proposed_action, state, reason)
     
     def _get_correlation_group(self, symbol):
         """Tìm nhóm tương quan của 1 symbol."""
@@ -366,6 +768,100 @@ class RiskManagerAgent:
                 count += 1
         return count
 
+    @staticmethod
+    def _pearson_correlation(left, right):
+        size = min(len(left), len(right))
+        if size < 20:
+            return 0.0
+        left = left[-size:]
+        right = right[-size:]
+        left_mean = sum(left) / size
+        right_mean = sum(right) / size
+        numerator = sum(
+            (left_value - left_mean) * (right_value - right_mean)
+            for left_value, right_value in zip(left, right)
+        )
+        left_variance = sum((value - left_mean) ** 2 for value in left)
+        right_variance = sum((value - right_mean) ** 2 for value in right)
+        denominator = math.sqrt(left_variance * right_variance)
+        if denominator <= 0:
+            return 0.0
+        return max(-1.0, min(1.0, numerator / denominator))
+
+    def _get_cached_hourly_returns(self, exchange, symbol):
+        cache_key = (id(exchange), str(symbol))
+        now = time.time()
+        with self.correlation_cache_lock:
+            cached = self.correlation_return_cache.get(cache_key)
+            if cached and now - cached['time'] < self.CORRELATION_CACHE_TTL:
+                return cached['data']
+        try:
+            exchange_symbol = _exchange_market_symbol(exchange, symbol)
+            if not exchange_symbol:
+                return []
+            bars = exchange.fetch_ohlcv(exchange_symbol, '1h', limit=96)
+            closes = []
+            for bar in bars or []:
+                try:
+                    close = float(bar[4])
+                except (IndexError, TypeError, ValueError):
+                    continue
+                if math.isfinite(close) and close > 0:
+                    closes.append(close)
+            returns = [
+                (current - previous) / previous
+                for previous, current in zip(closes, closes[1:])
+                if previous > 0
+            ]
+        except Exception as exc:
+            logging.debug("Could not load correlation history for %s: %s", symbol, exc)
+            returns = []
+        with self.correlation_cache_lock:
+            self.correlation_return_cache[cache_key] = {
+                'data': returns,
+                'time': now,
+            }
+        return returns
+
+    def get_dynamic_correlation_penalty(self, exchange, symbol, signal, active_positions):
+        """Measure live return correlation and return a size-only penalty."""
+        expected_type = 'LONG' if signal == 'BUY' else 'SHORT'
+        candidate_returns = self._get_cached_hourly_returns(exchange, symbol)
+        if len(candidate_returns) < 20:
+            return 0.0, 0.0, None
+        strongest_correlation = 0.0
+        strongest_symbol = None
+        checked_symbols = set()
+        for pos_key, position in active_positions.items():
+            if not isinstance(position, dict):
+                continue
+            if str(position.get('type', '')).upper() != expected_type:
+                continue
+            parts = str(pos_key).rsplit('_', 1)
+            if len(parts) != 2:
+                continue
+            position_symbol = parts[0]
+            if position_symbol in checked_symbols:
+                continue
+            checked_symbols.add(position_symbol)
+            position_returns = self._get_cached_hourly_returns(
+                exchange, position_symbol
+            )
+            correlation = self._pearson_correlation(
+                candidate_returns, position_returns
+            )
+            if correlation > strongest_correlation:
+                strongest_correlation = correlation
+                strongest_symbol = position_symbol
+        if strongest_correlation < self.CORRELATION_THRESHOLD:
+            return 0.0, strongest_correlation, strongest_symbol
+        severity = (
+            (strongest_correlation - self.CORRELATION_THRESHOLD)
+            / (1.0 - self.CORRELATION_THRESHOLD)
+        )
+        penalty = min(0.25, 0.10 + max(0.0, severity) * 0.15)
+        return penalty, strongest_correlation, strongest_symbol
+
     def entry_limit_reason(self, symbol, signal, active_positions):
         """Check deterministic position limits without calling external services."""
         if signal not in {'BUY', 'SELL'}:
@@ -384,12 +880,39 @@ class RiskManagerAgent:
             return f"Too many same-direction positions in {corr_group}."
         return None
         
-    def assess_risk(self, exchange, symbol, signal, ml_prob, sentiment_score, is_extreme_fud, active_positions, macro_trend='UNKNOWN', rsi_value=50, regime='UNKNOWN'):
+    def assess_risk(
+        self,
+        exchange,
+        symbol,
+        signal,
+        ml_prob,
+        sentiment_score,
+        is_extreme_fud,
+        active_positions,
+        macro_trend='UNKNOWN',
+        rsi_value=50,
+        regime='UNKNOWN',
+        memory_penalty=0.0,
+        ml_confidence=0.0,
+        expected_value=None,
+    ):
         ml_prob = min(1.0, max(0.0, _finite_number(ml_prob, 0.5)))
         sentiment_score = min(100.0, max(0.0, _finite_number(sentiment_score, 50.0)))
         rsi_value = min(100.0, max(0.0, _finite_number(rsi_value, 50.0)))
         if is_extreme_fud:
             return False, 0, "🚨 VETO: Thị trường đang hoảng loạn cực độ hoặc có tin xấu (Hack/Crash). Dừng mọi giao dịch."
+
+        if isinstance(expected_value, dict):
+            ev = _finite_number(expected_value.get('net_ev_pct'), -1.0)
+            minimum_ev = max(
+                ENTRY_MIN_EXPECTED_VALUE_PCT,
+                _finite_number(expected_value.get('minimum_ev_pct'), ENTRY_MIN_EXPECTED_VALUE_PCT),
+            )
+            if not expected_value.get('valid') or ev < minimum_ev:
+                return False, 0, (
+                    f"EXPECTED_VALUE_VETO: lợi thế ròng {ev:.2%} thấp hơn ngưỡng {minimum_ev:.2%} "
+                    f"sau phí/trượt giá."
+                )
             
         # 1. Tư duy bầy đàn: Đếm số lệnh
         valid_positions = [p for p in active_positions.values() if isinstance(p, dict)]
@@ -413,6 +936,8 @@ class RiskManagerAgent:
             return False, 0, "Thị trường đang quá hưng phấn."
             
         exchange_symbol = _exchange_market_symbol(exchange, symbol)
+        if not exchange_symbol:
+            return False, 0, f"Unsupported exchange market for {symbol}."
 
         try:
             now = time.time()
@@ -420,11 +945,14 @@ class RiskManagerAgent:
             if cache_key_fr in self.api_cache and now - self.api_cache[cache_key_fr]['time'] < self.CACHE_TTL:
                 funding_rate = self.api_cache[cache_key_fr]['data']
             else:
-                if exchange.has.get('fetchFundingRate'):
+                exchange_has = getattr(exchange, 'has', {})
+                if not isinstance(exchange_has, dict) or not exchange_has.get('fetchFundingRate'):
+                    if not PAPER_TRADING:
+                        return False, 0, "LIVE_RISK_DATA_UNAVAILABLE: funding rate endpoint."
+                    funding_rate = 0
+                else:
                     funding_info = exchange.fetch_funding_rate(exchange_symbol)
                     funding_rate = float(funding_info.get('fundingRate', 0) or 0)
-                else:
-                    funding_rate = 0
                 self.api_cache[cache_key_fr] = {'data': funding_rate, 'time': now}
                 
             if signal == 'BUY' and funding_rate > 0.001:  # Funding rate > 0.1% (Extreme Longs)
@@ -433,6 +961,8 @@ class RiskManagerAgent:
                 return False, 0, "Funding Rate quá âm (<-0.1%). Đám đông đang fomo SHORT, rủi ro bị PUMP."
         except Exception as e:
             logging.debug(f"Không lấy được funding rate cho {symbol}: {e}")
+            if not PAPER_TRADING:
+                return False, 0, "LIVE_RISK_DATA_UNAVAILABLE: funding rate response."
             
         # 4. Rada Cá Mập (Whale Tracking - Book & Trades)
         try:
@@ -441,6 +971,10 @@ class RiskManagerAgent:
             if cache_key_tr in self.api_cache and now - self.api_cache[cache_key_tr]['time'] < self.CACHE_TTL:
                 recent_trades = self.api_cache[cache_key_tr]['data']
             else:
+                exchange_has = getattr(exchange, 'has', {})
+                if not isinstance(exchange_has, dict) or not exchange_has.get('fetchTrades'):
+                    if not PAPER_TRADING:
+                        return False, 0, "LIVE_RISK_DATA_UNAVAILABLE: recent trades endpoint."
                 recent_trades = exchange.fetch_trades(exchange_symbol, limit=20)
                 self.api_cache[cache_key_tr] = {'data': recent_trades, 'time': now}
                 
@@ -466,6 +1000,8 @@ class RiskManagerAgent:
                 return False, 0, "Phát hiện Cá Mập GOM HÀNG (Dòng tiền thực)."
         except Exception as e:
             logging.debug(f"⚠️ Không quét được dòng tiền {symbol}: {e}")
+            if not PAPER_TRADING:
+                return False, 0, "LIVE_RISK_DATA_UNAVAILABLE: recent trades response."
         
         # 4.5 Quét Order Book (Whale Walls)
         try:
@@ -474,6 +1010,10 @@ class RiskManagerAgent:
             if cache_key_ob in self.api_cache and now - self.api_cache[cache_key_ob]['time'] < self.CACHE_TTL:
                 whale_wall_status = self.api_cache[cache_key_ob]['data']
             else:
+                exchange_has = getattr(exchange, 'has', {})
+                if not isinstance(exchange_has, dict) or not exchange_has.get('fetchOrderBook'):
+                    if not PAPER_TRADING:
+                        return False, 0, "LIVE_RISK_DATA_UNAVAILABLE: order book endpoint."
                 whale_wall_status = strategy.check_whale_walls(exchange, exchange_symbol)
                 self.api_cache[cache_key_ob] = {'data': whale_wall_status, 'time': now}
                 
@@ -483,6 +1023,8 @@ class RiskManagerAgent:
                 return False, 0, "Phát hiện tường MUA khổng lồ trong sổ lệnh."
         except Exception as e:
             logging.debug(f"⚠️ Không quét được Order Book {symbol}: {e}")
+            if not PAPER_TRADING:
+                return False, 0, "LIVE_RISK_DATA_UNAVAILABLE: order book response."
         
         # 5. Mắt thần On-chain (Whale Tracker)
         whale_status, network_activity = get_whale_movements()
@@ -495,7 +1037,17 @@ class RiskManagerAgent:
             logging.info(f"🐋 [On-chain] Cá mập đang GOM HÀNG trên Blockchain, nhưng vẫn thử Short ngắn hạn (Scalp).")
         # 6. Deep Reinforcement Learning (DQN) Neural Network
         # Bước 1.1: Tham khảo não bộ DQN
-        state = self.get_dqn_state(sentiment_score, macro_trend, rsi_value, len(active_positions))
+        memory_penalty = min(0.25, max(0.0, _finite_number(memory_penalty)))
+        state = self.get_dqn_state(
+            sentiment_score,
+            macro_trend,
+            rsi_value,
+            len(active_positions),
+            ml_prob,
+            ml_confidence,
+            regime,
+            memory_penalty,
+        )
         dqn_is_ready = bool(
             self.dqn
             and self.dqn_lock
@@ -534,6 +1086,41 @@ class RiskManagerAgent:
             kelly_factor *= 0.7
         elif self.consecutive_wins >= 3:
             kelly_factor = min(kelly_factor * 1.2, 1.5)
+
+        if str(regime).upper() == 'HIGH_VOLATILITY':
+            kelly_factor *= 0.5
+        elif str(regime).upper() == 'TRANSITIONAL':
+            kelly_factor *= 0.75
+
+        if memory_penalty > 0:
+            kelly_factor *= 1.0 - memory_penalty
+            logging.info(
+                "[MEMORY ADVISORY] %s %s has similar loss contexts; sizing reduced by %.0f%%.",
+                symbol,
+                signal,
+                memory_penalty * 100,
+            )
+
+        correlation_penalty = 0.0
+        strongest_correlation = 0.0
+        correlated_symbol = None
+        if valid_positions:
+            (
+                correlation_penalty,
+                strongest_correlation,
+                correlated_symbol,
+            ) = self.get_dynamic_correlation_penalty(
+                exchange, symbol, signal, active_positions
+            )
+        if correlation_penalty > 0:
+            kelly_factor *= 1.0 - correlation_penalty
+            logging.info(
+                "[PORTFOLIO CORRELATION] %s tracks %s at %.2f; sizing reduced by %.0f%%.",
+                symbol,
+                correlated_symbol,
+                strongest_correlation,
+                correlation_penalty * 100,
+            )
             
         # MONTE CARLO CHECK
         # MED-03 FIX: Dùng RISK_PER_TRADE_PCT thực thay vì hardcode 2%
@@ -543,7 +1130,10 @@ class RiskManagerAgent:
             kelly_factor *= 0.5
             logging.info(f"⚠️ [MONTE CARLO] Xác suất cháy tài khoản: {ruin_prob*100:.1f}%. Giảm 50% Size.")
         
-        return True, kelly_factor, f"An toàn (DQN advisory: {q_score:.2f}, Kelly: {kelly_factor:.2f})."
+        return True, kelly_factor, (
+            f"An toàn (regime: {regime}, DQN advisory: {q_score:.2f}, memory: -{memory_penalty:.0%}, "
+            f"correlation: -{correlation_penalty:.0%}, Kelly: {kelly_factor:.2f})."
+        )
 
 class ExecutionerAgent:
     """Sát thủ Khớp lệnh (Execution AI): Chẻ nhỏ lệnh (TWAP) tàng hình."""
@@ -556,9 +1146,39 @@ class ExecutionerAgent:
         Args:
             reduce_only (bool): Nếu True, chỉ đóng position (không mở mới). Bắt buộc khi đóng Future position.
         """
-        return self._execute_twap_order_safe(
-            exchange, symbol, side, amount, market_type, chunks, reduce_only
+        execution_started = time.perf_counter()
+        try:
+            result = self._execute_twap_order_safe(
+                exchange, symbol, side, amount, market_type, chunks, reduce_only
+            )
+        except Exception:
+            self._record_order_metrics(
+                'error', market_type, reduce_only, symbol, execution_started
+            )
+            raise
+        submitted = _finite_number(getattr(result, 'submitted_amount', 0.0))
+        if result.complete:
+            outcome = 'complete'
+        elif submitted > 0:
+            outcome = 'partial'
+        else:
+            outcome = 'rejected'
+        self._record_order_metrics(
+            outcome, market_type, reduce_only, symbol, execution_started
         )
+        return result
+
+    @staticmethod
+    def _record_order_metrics(outcome, market_type, reduce_only, symbol, execution_started):
+        """Observability must never change or obscure an exchange outcome."""
+        try:
+            runtime_metrics.record_execution(outcome, market_type, reduce_only)
+            runtime_metrics.record_latency(
+                'order', (time.perf_counter() - execution_started) * 1000,
+                symbol=symbol, status=outcome,
+            )
+        except Exception as exc:
+            logging.warning("Could not record order metrics for %s: %s", symbol, exc)
 
     def _execute_twap_order_safe(
         self, exchange, symbol, side, amount, market_type, chunks, reduce_only
@@ -571,7 +1191,9 @@ class ExecutionerAgent:
             return OrderExecutionResult(amount, error="Order amount must be positive")
 
         market_type = str(market_type).lower()
-        exchange_symbol = to_binance_usdm_symbol(symbol) if market_type == 'future' else symbol
+        exchange_symbol = resolve_exchange_symbol(exchange, symbol)
+        if not exchange_symbol:
+            return OrderExecutionResult(amount, error=f"No active exchange market for {symbol}")
 
         try:
             chunks = max(1, int(chunks))

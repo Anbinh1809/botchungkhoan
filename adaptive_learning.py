@@ -9,16 +9,23 @@ import threading
 import time
 from collections import deque
 
+from paper_ledger import is_valid_performance_event
+
 
 PERFORMANCE_FILE = "performance_history.json"
 ADAPTIVE_PARAMS_FILE = "adaptive_params.json"
 ADAPTIVE_HISTORY_FILE = "adaptive_history.json"
 TRAINING_HISTORY_FILE = "paper_training_history.json"
+DECISION_STATS_FILE = "decision_stats.json"
 PERFORMANCE_WINDOW = 50
 EQUITY_WINDOW = 200
 ADAPTIVE_HISTORY_LIMIT = 200
 TRAINING_HISTORY_LIMIT = 5_000
 TRAINING_EQUITY_HISTORY_LIMIT = 10_000
+MAX_DECISION_REASONS = 64
+MAX_DECISION_SYMBOLS = 256
+MAX_DECISION_SIGNALS = 16
+MAX_DECISION_REGIMES = 32
 
 # Passing this checklist means the bot has accumulated enough paper evidence for
 # a human review. It is deliberately not an automatic live-trading switch.
@@ -34,6 +41,7 @@ READINESS_MAX_DRAWDOWN = 0.08
 READINESS_MIN_ML_SAMPLES_PER_SYMBOL = 50
 READINESS_MIN_ML_SYMBOLS = 10
 READINESS_MIN_ML_ACCURACY = 0.54
+READINESS_MAX_ML_BRIER = 0.24
 READINESS_MAX_ML_STALENESS_SECONDS = 15 * 60
 
 _file_lock = threading.RLock()
@@ -94,14 +102,214 @@ def _number(value, default=0.0):
     return result if math.isfinite(result) else default
 
 
+class DecisionFunnel:
+    """Persist why signals were filtered so Paper results stay diagnosable."""
+
+    def __init__(self, path=DECISION_STATS_FILE):
+        self.path = path
+        self.lock = threading.RLock()
+        self.total_events = 0
+        self.reason_counts = {}
+        self.symbol_counts = {}
+        self.signal_counts = {}
+        self.regime_counts = {}
+        self.recent_events = []
+        self.last_persisted = 0.0
+        self._load()
+
+    def _load(self):
+        payload = _read_json(self.path, {})
+        if not isinstance(payload, dict):
+            return
+        try:
+            self.total_events = max(0, int(payload.get("total_events", 0)))
+        except (TypeError, ValueError, OverflowError):
+            self.total_events = 0
+        for field, target, limit, fallback in (
+            ("reason_counts", self.reason_counts, MAX_DECISION_REASONS, "other_reason"),
+            ("symbol_counts", self.symbol_counts, MAX_DECISION_SYMBOLS, "other_symbol"),
+            ("signal_counts", self.signal_counts, MAX_DECISION_SIGNALS, "other_signal"),
+        ):
+            values = payload.get(field, {})
+            if not isinstance(values, dict):
+                continue
+            for key, value in values.items():
+                key = str(key)[:80] or fallback
+                if key not in target and len(target) >= max(1, limit - 1):
+                    key = fallback
+                if isinstance(value, dict):
+                    bucket = target.setdefault(key, {})
+                    if not isinstance(bucket, dict):
+                        bucket = {}
+                        target[key] = bucket
+                    for child, count in value.items():
+                        if self._valid_count(count):
+                            child = str(child)[:80] or "other_reason"
+                            bucket[child] = bucket.get(child, 0) + max(0, int(count))
+                elif self._valid_count(value):
+                    target[key] = target.get(key, 0) + max(0, int(value))
+        regimes = payload.get("regime_counts", {})
+        if isinstance(regimes, dict):
+            for key, value in regimes.items():
+                if not self._valid_count(value):
+                    continue
+                key = str(key)[:80] or "other_regime"
+                if (
+                    key not in self.regime_counts
+                    and len(self.regime_counts) >= MAX_DECISION_REGIMES - 1
+                ):
+                    key = "other_regime"
+                self.regime_counts[key] = self.regime_counts.get(key, 0) + max(0, int(value))
+        events = payload.get("recent_events", [])
+        if isinstance(events, list):
+            self.recent_events = [item for item in events[-100:] if isinstance(item, dict)]
+
+    @staticmethod
+    def _valid_count(value):
+        try:
+            return int(value) >= 0
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    @staticmethod
+    def _key(value, fallback):
+        text = str(value or fallback).strip().lower()
+        return text[:80] or fallback
+
+    @staticmethod
+    def _bounded_key(mapping, key, limit, fallback):
+        if key != fallback and key not in mapping and len(mapping) >= max(1, limit - 1):
+            return fallback
+        return key
+
+    def _persist(self):
+        recent_summary = self._recent_summary()
+        _write_json_atomic(
+            self.path,
+            {
+                "schema_version": 2,
+                "updated_at": time.time(),
+                "total_events": self.total_events,
+                "reason_counts": self.reason_counts,
+                "symbol_counts": self.symbol_counts,
+                "signal_counts": self.signal_counts,
+                "regime_counts": self.regime_counts,
+                "recent_events": self.recent_events[-100:],
+                "recent_summary": recent_summary,
+            },
+        )
+        self.last_persisted = time.time()
+
+    def _recent_summary(self):
+        """Summarize the bounded recent window without changing entry policy."""
+        events = self.recent_events[-100:]
+        reason_counts = {}
+        directional_signals = 0
+        entry_opened = 0
+        for event in events:
+            reason = self._key(event.get("reason"), "unknown")
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+            signal = self._key(event.get("signal"), "unknown")
+            if signal in {"buy", "sell"}:
+                directional_signals += 1
+            if reason == "entry_opened":
+                entry_opened += 1
+        top_reason = max(reason_counts.items(), key=lambda item: item[1])[0] if reason_counts else None
+        return {
+            "window_events": len(events),
+            "directional_signals": directional_signals,
+            "entry_opened": entry_opened,
+            "top_reason": top_reason,
+            "top_reason_count": reason_counts.get(top_reason, 0) if top_reason else 0,
+            "reason_counts": dict(sorted(reason_counts.items(), key=lambda item: item[1], reverse=True)),
+        }
+
+    def record(self, reason, symbol=None, signal=None, regime=None, expected_value=None, details=None):
+        reason = self._key(reason, "unknown")
+        symbol = self._key(symbol, "unknown")
+        signal = self._key(signal, "unknown")
+        with self.lock:
+            reason = self._bounded_key(
+                self.reason_counts, reason, MAX_DECISION_REASONS, "other_reason"
+            )
+            symbol = self._bounded_key(
+                self.symbol_counts, symbol, MAX_DECISION_SYMBOLS, "other_symbol"
+            )
+            signal = self._bounded_key(
+                self.signal_counts, signal, MAX_DECISION_SIGNALS, "other_signal"
+            )
+            self.total_events += 1
+            self.reason_counts[reason] = self.reason_counts.get(reason, 0) + 1
+            symbol_reasons = self.symbol_counts.setdefault(symbol, {})
+            symbol_reasons[reason] = symbol_reasons.get(reason, 0) + 1
+            self.signal_counts[signal] = self.signal_counts.get(signal, 0) + 1
+            regime_key = self._key(regime, "unknown")
+            regime_key = self._bounded_key(
+                self.regime_counts, regime_key, MAX_DECISION_REGIMES, "other_regime"
+            )
+            self.regime_counts[regime_key] = self.regime_counts.get(regime_key, 0) + 1
+            event = {
+                "timestamp": time.time(),
+                "reason": reason,
+                "symbol": symbol,
+                "signal": signal,
+                "regime": regime_key,
+            }
+            if expected_value is not None:
+                event["expected_value_pct"] = _number(expected_value)
+            if details:
+                event["details"] = str(details)[:180]
+            self.recent_events.append(event)
+            self.recent_events = self.recent_events[-100:]
+            if (
+                self.total_events == 1
+                or self.total_events % 25 == 0
+                or time.time() - self.last_persisted >= 30
+            ):
+                self._persist()
+
+    def persist(self):
+        with self.lock:
+            self._persist()
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "schema_version": 2,
+                "updated_at": self.last_persisted or None,
+                "total_events": self.total_events,
+                "reason_counts": dict(sorted(
+                    self.reason_counts.items(),
+                    key=lambda item: item[1],
+                    reverse=True,
+                )),
+                "signal_counts": dict(self.signal_counts),
+                "regime_counts": dict(self.regime_counts),
+                "recent_events": list(self.recent_events[-20:]),
+                "recent_summary": self._recent_summary(),
+                "symbols_tracked": len(self.symbol_counts),
+            }
+
+
 def summarize_performance(trades, equity_curve):
     """Return one consistent, JSON-safe summary for the dashboard and tuner."""
-    safe_trades = [trade for trade in trades if isinstance(trade, dict)]
+    all_events = [trade for trade in trades if isinstance(trade, dict)]
+    # A scale-out is a realized cash-flow event, not a new completed trade.
+    # Counting it as a separate win/loss inflates sample size and distorts risk
+    # adaptation, especially when a losing remainder is closed later.
+    safe_trades = [
+        trade for trade in all_events
+        if is_valid_performance_event(trade) and trade.get("event", "close") == "close"
+    ]
     pnl_values = [_number(trade.get("profit_usdt")) for trade in safe_trades]
+    realized_events = [
+        trade for trade in all_events if is_valid_performance_event(trade)
+    ]
+    realized_pnl_values = [_number(trade.get("profit_usdt")) for trade in realized_events]
     profit_values = [_number(trade.get("profit_pct")) for trade in safe_trades]
     wins = sum(1 for trade in safe_trades if _number(trade.get("profit_usdt")) > 0)
-    gross_profit = sum(value for value in pnl_values if value > 0)
-    gross_loss = abs(sum(value for value in pnl_values if value < 0))
+    gross_profit = sum(value for value in realized_pnl_values if value > 0)
+    gross_loss = abs(sum(value for value in realized_pnl_values if value < 0))
     total_trades = len(safe_trades)
 
     peak_equity = None
@@ -133,11 +341,12 @@ def summarize_performance(trades, equity_curve):
 
     return {
         "total_trades": total_trades,
+        "partial_events": max(0, len(all_events) - total_trades),
         "paper_trades": paper_trades,
         "live_trades": live_trades,
         "win_rate": wins / total_trades if total_trades else 0.0,
         "avg_profit_pct": average_return,
-        "rolling_realized_pnl": sum(pnl_values),
+        "rolling_realized_pnl": sum(realized_pnl_values),
         "gross_profit": gross_profit,
         "gross_loss": gross_loss,
         "profit_factor": gross_profit / gross_loss if gross_loss else None,
@@ -151,6 +360,33 @@ def summarize_performance(trades, equity_curve):
         "sample_status": (
             "warming_up" if total_trades < 20 else "provisional" if total_trades < PERFORMANCE_WINDOW else "measured"
         ),
+    }
+
+
+def summarize_performance_breakdown(trades):
+    """Return realized results split by coin and market regime.
+
+    Historical records without a regime are kept under ``UNKNOWN`` instead of
+    being back-filled with invented labels.  This makes weak coins/regimes
+    visible while preserving the integrity of the existing Paper ledger.
+    """
+    groups = {"by_symbol": {}, "by_regime": {}}
+    for trade in trades if isinstance(trades, list) else []:
+        if (
+            not is_valid_performance_event(trade)
+            or trade.get("event", "close") != "close"
+        ):
+            continue
+        symbol = str(trade.get("symbol") or "UNKNOWN").strip().upper() or "UNKNOWN"
+        regime = str(trade.get("regime") or "UNKNOWN").strip().upper() or "UNKNOWN"
+        groups["by_symbol"].setdefault(symbol, []).append(trade)
+        groups["by_regime"].setdefault(regime, []).append(trade)
+    return {
+        group_name: {
+            key: summarize_performance(group, [])
+            for key, group in sorted(grouped.items())
+        }
+        for group_name, grouped in groups.items()
     }
 
 
@@ -189,6 +425,7 @@ def evaluate_paper_readiness(trades, equity_curve, ml_health, now=None):
         trade
         for trade in trades
         if isinstance(trade, dict)
+        and is_valid_performance_event(trade)
         and trade.get("mode", "paper") == "paper"
         and trade.get("event", "close") == "close"
     ]
@@ -216,17 +453,26 @@ def evaluate_paper_readiness(trades, equity_curve, ml_health, now=None):
     evaluated_ml_symbols = []
     weighted_ml_samples = 0
     weighted_ml_correct = 0.0
+    weighted_ml_brier_total = 0.0
     for symbol, snapshot in ml_symbols.items():
         if not isinstance(snapshot, dict):
             continue
         samples = int(max(0, _number(snapshot.get("samples"))))
         accuracy = min(1.0, max(0.0, _number(snapshot.get("accuracy"))))
+        brier_score = min(
+            1.0, max(0.0, _number(snapshot.get("brier_score"), 0.25))
+        )
         if samples >= READINESS_MIN_ML_SAMPLES_PER_SYMBOL:
             evaluated_ml_symbols.append(str(symbol))
             weighted_ml_samples += samples
             weighted_ml_correct += samples * accuracy
+            weighted_ml_brier_total += samples * brier_score
     weighted_ml_accuracy = (
         weighted_ml_correct / weighted_ml_samples if weighted_ml_samples else 0.0
+    )
+    weighted_ml_brier = (
+        weighted_ml_brier_total / weighted_ml_samples
+        if weighted_ml_samples else 0.25
     )
     ml_updated_at = _number(ml_health.get("updated_at"))
     ml_is_fresh = bool(
@@ -315,6 +561,14 @@ def evaluate_paper_readiness(trades, equity_curve, ml_health, now=None):
             round(READINESS_MIN_ML_ACCURACY * 100, 2),
             weighted_ml_samples > 0 and weighted_ml_accuracy >= READINESS_MIN_ML_ACCURACY,
             "Chỉ dùng các coin đã đủ mẫu kiểm tra riêng.",
+        ),
+        _criterion(
+            "ml_calibration",
+            "Sai số xác suất ML (Brier)",
+            round(weighted_ml_brier, 4),
+            READINESS_MAX_ML_BRIER,
+            weighted_ml_samples > 0 and weighted_ml_brier <= READINESS_MAX_ML_BRIER,
+            "Xác suất phải được hiệu chuẩn, không chỉ đoán đúng hướng.",
         ),
         _criterion(
             "ml_freshness",
@@ -446,6 +700,10 @@ class PerformanceTracker:
                 },
             )
 
+    def persist(self):
+        """Rewrite both ledgers after a startup migration or manual repair."""
+        self._save_history()
+
     def record_trade(
         self,
         symbol,
@@ -457,6 +715,7 @@ class PerformanceTracker:
         *,
         mode="paper",
         event="close",
+        regime="UNKNOWN",
     ):
         """Record a realized position event after validating all numeric fields."""
         numeric_fields = (entry_price, exit_price, profit_usdt, profit_pct)
@@ -475,6 +734,7 @@ class PerformanceTracker:
             "is_win": _number(profit_usdt) > 0,
             "mode": mode if mode in {"paper", "live"} else "unknown",
             "event": event if event in {"close", "scale_out"} else "close",
+            "regime": str(regime or "UNKNOWN").upper(),
         }
         self.trades.append(trade)
         self.training_trades.append(trade)
@@ -507,8 +767,11 @@ class PerformanceTracker:
         if not self.trades:
             return 0
         streak = 0
-        last_is_win = bool(self.trades[-1].get("is_win", False))
-        for trade in reversed(self.trades):
+        valid_trades = [trade for trade in self.trades if is_valid_performance_event(trade)]
+        if not valid_trades:
+            return 0
+        last_is_win = bool(valid_trades[-1].get("is_win", False))
+        for trade in reversed(valid_trades):
             if bool(trade.get("is_win", False)) != last_is_win:
                 break
             streak += 1
@@ -538,6 +801,10 @@ class AdaptiveParameterTuner:
     """Tune parameters smoothly, retaining evidence for every adjustment."""
 
     TUNE_INTERVAL = 300
+    # Do not tune from a small, noisy sample. Risk Guard remains independent
+    # and can still halt entries immediately when loss limits are reached.
+    MIN_TRADES_FOR_BASELINE_TUNING = 50
+    MIN_NEW_TRADES_BETWEEN_TUNES = 10
     MIN_TRADES_FOR_DEFENSIVE_TUNING = 10
     MIN_TRADES_FOR_EXPANSION = 50
     MIN_PROFIT_FACTOR_FOR_EXPANSION = 1.15
@@ -547,9 +814,28 @@ class AdaptiveParameterTuner:
     def __init__(self, performance_tracker):
         self.perf = performance_tracker
         self.last_tune_time = 0
+        self.last_tune_trade_count = 0
         self.current_params = self._load_params()
         self.ema_alpha = 0.3
+        self._restore_tune_checkpoint()
         self._save_params()
+
+    def _restore_tune_checkpoint(self):
+        """Preserve the minimum-new-trades rule across process restarts."""
+        data = _read_json(ADAPTIVE_HISTORY_FILE, {})
+        history = data.get("history", []) if isinstance(data, dict) else []
+        if not isinstance(history, list):
+            return
+        entries = [item for item in history if isinstance(item, dict)]
+        if not entries:
+            return
+        latest = entries[-1]
+        self.last_tune_time = max(0.0, _number(latest.get("timestamp"), 0.0))
+        performance = latest.get("performance", {})
+        if isinstance(performance, dict):
+            self.last_tune_trade_count = max(
+                0, int(_number(performance.get("total_trades"), 0))
+            )
 
     def _bound_params(self, params):
         bounded = dict(params)
@@ -601,17 +887,26 @@ class AdaptiveParameterTuner:
         with _file_lock:
             _write_json_atomic(ADAPTIVE_HISTORY_FILE, payload)
 
-    def should_tune(self):
-        return time.time() - self.last_tune_time >= self.TUNE_INTERVAL
+    def should_tune(self, total_trades=None):
+        if time.time() - self.last_tune_time < self.TUNE_INTERVAL:
+            return False
+        if total_trades is None:
+            return True
+        total_trades = max(0, int(_number(total_trades)))
+        if total_trades < self.MIN_TRADES_FOR_BASELINE_TUNING:
+            return False
+        return total_trades - self.last_tune_trade_count >= self.MIN_NEW_TRADES_BETWEEN_TUNES
 
     def tune(self, current_regime="UNKNOWN"):
-        if not self.should_tune():
+        performance = self.perf.get_performance_summary()
+        total_trades = performance["total_trades"]
+        if not self.should_tune(total_trades):
             return self.current_params
 
         self.last_tune_time = time.time()
+        self.last_tune_trade_count = total_trades
         before = self.current_params.copy()
         target_params = REGIME_PARAM_DEFAULTS.get(current_regime, REGIME_PARAM_DEFAULTS["UNKNOWN"]).copy()
-        performance = self.perf.get_performance_summary()
         win_rate = performance["win_rate"]
         streak = performance["streak"]
         total_trades = performance["total_trades"]
@@ -670,6 +965,52 @@ class AdaptiveParameterTuner:
 
     def get_current_params(self):
         return self.current_params.copy()
+
+
+def get_adaptive_validation_snapshot():
+    """Expose why adaptive tuning is or is not allowed to move parameters."""
+    training = load_paper_training_history()
+    trades = training.get("trades", []) if isinstance(training, dict) else []
+    equity_curve = training.get("equity_curve", []) if isinstance(training, dict) else []
+    performance = summarize_performance(trades, equity_curve)
+    total_trades = int(max(0, _number(performance.get("total_trades"))))
+    profit_factor = performance.get("profit_factor")
+    max_drawdown = _number(performance.get("max_drawdown"))
+    baseline_min = AdaptiveParameterTuner.MIN_TRADES_FOR_BASELINE_TUNING
+    expansion_min = AdaptiveParameterTuner.MIN_TRADES_FOR_EXPANSION
+    expansion_ready = (
+        total_trades >= expansion_min
+        and performance.get("win_rate", 0.0) > 0.65
+        and performance.get("avg_profit_pct", 0.0) > 0
+        and profit_factor is not None
+        and profit_factor >= AdaptiveParameterTuner.MIN_PROFIT_FACTOR_FOR_EXPANSION
+        and max_drawdown <= AdaptiveParameterTuner.MAX_DRAWDOWN_FOR_EXPANSION
+    )
+    if expansion_ready:
+        status = "validated_for_modest_expansion"
+    elif total_trades >= baseline_min:
+        status = "baseline_only"
+    else:
+        status = "waiting_for_evidence"
+    return {
+        "schema_version": 1,
+        "status": status,
+        "total_trades": total_trades,
+        "baseline_min_trades": baseline_min,
+        "min_new_trades_between_tunes": AdaptiveParameterTuner.MIN_NEW_TRADES_BETWEEN_TUNES,
+        "expansion_min_trades": expansion_min,
+        "expansion_ready": expansion_ready,
+        "profit_factor": profit_factor,
+        "max_drawdown": max_drawdown,
+        "win_rate": _number(performance.get("win_rate")),
+        "reason": (
+            "Chưa đủ mẫu để tune baseline."
+            if total_trades < baseline_min
+            else "Chỉ cho phép tune phòng thủ; mở rộng vẫn bị khóa."
+            if not expansion_ready
+            else "Đủ điều kiện thống kê cho mở rộng rất nhỏ, vẫn cần review thủ công."
+        ),
+    }
 
 
 class DecayingMemory:

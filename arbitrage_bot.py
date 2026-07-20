@@ -11,9 +11,10 @@ from config import (
     API_KEY,
     LIVE_TRADING_ACKNOWLEDGED,
     PAPER_TRADING,
+    EXCHANGE_TIMEOUT_MS,
     SECRET_KEY,
     SYMBOLS,
-    to_binance_usdm_symbol,
+    resolve_exchange_symbol,
 )
 from agents import ExecutionerAgent
 
@@ -79,6 +80,7 @@ def init_exchange(market_type):
     try:
         options = {
             'enableRateLimit': True,
+            'timeout': EXCHANGE_TIMEOUT_MS,
             'options': {'defaultType': market_type},
         }
         if not PAPER_TRADING and LIVE_TRADING_ACKNOWLEDGED and _has_live_credentials():
@@ -117,14 +119,17 @@ def run_arbitrage():
 def _amounts_from_state(data):
     if not isinstance(data, dict):
         return 0.0, 0.0
-    try:
-        legacy_amount = max(0.0, float(data.get('amount_coin', 0) or 0))
-        spot_amount = max(0.0, float(data.get('spot_amount', legacy_amount) or 0))
-        future_amount = max(0.0, float(data.get('future_amount', legacy_amount) or 0))
-    except (TypeError, ValueError):
-        return 0.0, 0.0
-    if not all(math.isfinite(amount) for amount in (spot_amount, future_amount)):
-        return 0.0, 0.0
+
+    def safe_amount(value):
+        try:
+            amount = float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, amount) if math.isfinite(amount) else 0.0
+
+    legacy_amount = safe_amount(data.get('amount_coin', 0))
+    spot_amount = safe_amount(data.get('spot_amount', legacy_amount))
+    future_amount = safe_amount(data.get('future_amount', legacy_amount))
     return (
         spot_amount,
         future_amount,
@@ -157,7 +162,16 @@ def _reserved_spot_usdt(active_arbitrage, all_tickers):
     reserved = 0.0
     for symbol, data in active_arbitrage.items():
         spot_amount, _future_amount = _amounts_from_state(data)
-        reserved += spot_amount * _ticker_price(all_tickers, symbol)
+        if spot_amount <= 0:
+            continue
+        price = _ticker_price(all_tickers, symbol)
+        if price <= 0:
+            logging.warning(
+                "Cannot value the active %s spot leg; reserving all cash for safety.",
+                symbol,
+            )
+            return float('inf')
+        reserved += spot_amount * price
     return max(0.0, reserved)
 
 
@@ -229,6 +243,19 @@ def _close_arbitrage_pair(executioner, ex_spot, ex_future, symbol, data, active_
     return spot_amount <= 1e-12 and future_amount <= 1e-12
 
 
+def _maintain_arbitrage_pair(
+    executioner, ex_spot, ex_future, symbol, data, active_arbitrage, funding_rate
+):
+    """Return False while an active pair still needs close or hedge recovery."""
+    if funding_rate < 0.0001:
+        return _close_arbitrage_pair(
+            executioner, ex_spot, ex_future, symbol, data, active_arbitrage
+        )
+    return _reconcile_arbitrage_pair(
+        executioner, ex_spot, ex_future, symbol, data, active_arbitrage
+    )
+
+
 def run_arbitrage_safe():
     logging.info("Starting funding-rate arbitrage bot with persistent hedge state.")
     ex_spot = init_exchange('spot')
@@ -246,7 +273,20 @@ def run_arbitrage_safe():
     executioner = ExecutionerAgent()
     active_arbitrage = load_arbitrage_state()
     min_funding_rate = 0.0005
-    futures_symbol_map = {symbol: to_binance_usdm_symbol(symbol) for symbol in SYMBOLS}
+    futures_symbol_map = {
+        symbol: exchange_symbol
+        for symbol in SYMBOLS
+        if (exchange_symbol := resolve_exchange_symbol(ex_future, symbol))
+    }
+    skipped_symbols = sorted(set(SYMBOLS) - set(futures_symbol_map))
+    if skipped_symbols:
+        logging.warning(
+            "Arbitrage bỏ qua symbol Futures không tồn tại: %s",
+            ", ".join(skipped_symbols),
+        )
+    if not futures_symbol_map:
+        logging.error("Arbitrage has no supported Futures symbols; stopping safely.")
+        return
 
     while True:
         try:
@@ -269,20 +309,22 @@ def run_arbitrage_safe():
                     funding_rate = float((all_funding.get(symbol) or {}).get('fundingRate', 0) or 0)
                 except (TypeError, ValueError):
                     continue
-                if funding_rate < 0.0001:
-                    _close_arbitrage_pair(executioner, ex_spot, ex_future, symbol, data, active_arbitrage)
-                elif not _reconcile_arbitrage_pair(
-                    executioner, ex_spot, ex_future, symbol, data, active_arbitrage
+                if not _maintain_arbitrage_pair(
+                    executioner, ex_spot, ex_future, symbol, data,
+                    active_arbitrage, funding_rate,
                 ):
                     unresolved_hedge = True
-                    logging.error("Arbitrage hedge remains unmatched for %s; new pairs are paused.", symbol)
+                    logging.error(
+                        "Arbitrage pair %s still needs close or hedge recovery; new pairs are paused.",
+                        symbol,
+                    )
 
             if unresolved_hedge:
                 time.sleep(300)
                 continue
 
             remaining_usdt = max(0.0, usdt_free - _reserved_spot_usdt(active_arbitrage, all_tickers))
-            for symbol in SYMBOLS:
+            for symbol in futures_symbol_map:
                 if symbol in active_arbitrage:
                     continue
                 try:

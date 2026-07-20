@@ -14,6 +14,7 @@ from config import (
     record_ai_provider_failure,
     record_ai_provider_success,
     set_groq_client_cooldown,
+    resolve_exchange_symbol,
 )
 import pandas as pd
 import ccxt
@@ -41,7 +42,11 @@ def evaluate_strategy_module(
         check_func = getattr(strategy_mod, 'check_buy_sell_signals')
         compute_func = getattr(strategy_mod, 'compute_indicators', None)
 
-        bars = exchange.fetch_ohlcv(symbol, '5m', limit=limit)
+        exchange_symbol = resolve_exchange_symbol(exchange, symbol)
+        if not exchange_symbol:
+            logging.warning("Skipping strategy evaluation for unavailable Futures symbol %s", symbol)
+            return None
+        bars = exchange.fetch_ohlcv(exchange_symbol, '5m', limit=limit)
         df = pd.DataFrame(
             bars,
             columns=[

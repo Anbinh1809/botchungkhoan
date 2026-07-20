@@ -127,6 +127,18 @@ class FuturesLeveragePolicyTests(unittest.TestCase):
         }
         self.assertEqual(main._position_leverage(legacy_position, 5), 20)
 
+    def test_paper_management_caps_legacy_leverage_metadata(self):
+        legacy_position = {
+            "leverage": 20,
+            "average_price": 100,
+            "total_amount_usdt": 10,
+            "total_amount_coin": 2,
+        }
+        self.assertEqual(
+            main._position_leverage(legacy_position, 5, config.EFFECTIVE_MAX_LEVERAGE),
+            config.EFFECTIVE_MAX_LEVERAGE,
+        )
+
     def test_settings_api_exposes_effective_per_coin_leverage(self):
         original_settings_file = dashboard_app.SETTINGS_FILE
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -138,10 +150,10 @@ class FuturesLeveragePolicyTests(unittest.TestCase):
                 )
                 self.assertEqual(response.status_code, 200)
                 settings = response.get_json()["settings"]
-                self.assertEqual(settings["max_leverage"], 125)
+                self.assertEqual(settings["max_leverage"], config.EFFECTIVE_MAX_LEVERAGE)
                 self.assertEqual(settings["futures_leverage_caps"]["BTC/USDT"], 125)
-                self.assertEqual(settings["futures_effective_leverages"]["BTC/USDT"], 125)
-                self.assertEqual(settings["futures_effective_leverages"]["PEPE/USDT"], 125)
+                self.assertEqual(settings["futures_effective_leverages"]["BTC/USDT"], config.EFFECTIVE_MAX_LEVERAGE)
+                self.assertEqual(settings["futures_effective_leverages"]["PEPE/USDT"], config.EFFECTIVE_MAX_LEVERAGE)
                 self.assertFalse(settings["futures_leverage_details"]["BTC/USDT"]["verified"])
             finally:
                 dashboard_app.SETTINGS_FILE = original_settings_file

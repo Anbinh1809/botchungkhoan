@@ -1,10 +1,11 @@
-import pandas as pd
 import random
 import logging
 import math
+import pandas as pd
 from ta.trend import MACD
 from ta.momentum import RSIIndicator
 from ta.volatility import AverageTrueRange
+from config import resolve_exchange_symbol
 
 ROUND_TRIP_FEE_PCT = 0.004
 
@@ -78,7 +79,11 @@ class GeneticEvolutionEngine:
     def run_evolution(self):
         logging.info(f"🧬 Khởi động Máy Tiến Hóa Darwin (Genetic Algorithm) cho {self.symbol}")
         try:
-            bars = self.exchange.fetch_ohlcv(self.symbol, '5m', limit=1000)
+            exchange_symbol = resolve_exchange_symbol(self.exchange, self.symbol)
+            if not exchange_symbol:
+                logging.warning("Skipping evolution for unavailable Futures symbol %s", self.symbol)
+                return None
+            bars = self.exchange.fetch_ohlcv(exchange_symbol, '5m', limit=1000)
             df = pd.DataFrame(bars, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
             # Never reward an unfinished candle in an evolutionary evaluation.
             df = df.iloc[:-1].copy()

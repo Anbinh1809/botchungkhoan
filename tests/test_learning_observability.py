@@ -3,6 +3,7 @@ import os
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 import adaptive_learning
 import agents
@@ -15,6 +16,40 @@ from app import app
 
 
 class LearningObservabilityTests(unittest.TestCase):
+    def test_performance_summary_keeps_scale_out_out_of_trade_sample_but_in_realized_pnl(self):
+        summary = adaptive_learning.summarize_performance(
+            [
+                {"profit_usdt": 2, "profit_pct": 0.02, "event": "scale_out"},
+                {"profit_usdt": -3, "profit_pct": -0.03, "event": "close"},
+            ],
+            [],
+        )
+        self.assertEqual(summary["total_trades"], 1)
+        self.assertEqual(summary["partial_events"], 1)
+        self.assertEqual(summary["rolling_realized_pnl"], -1)
+
+    def test_performance_breakdown_keeps_unknown_historical_regimes(self):
+        breakdown = adaptive_learning.summarize_performance_breakdown(
+            [
+                {
+                    "symbol": "BTC/USDT",
+                    "profit_usdt": 2,
+                    "profit_pct": 0.02,
+                    "event": "close",
+                    "regime": "TRENDING",
+                },
+                {
+                    "symbol": "ETH/USDT",
+                    "profit_usdt": -1,
+                    "profit_pct": -0.01,
+                    "event": "close",
+                },
+            ]
+        )
+        self.assertEqual(breakdown["by_symbol"]["BTC/USDT"]["total_trades"], 1)
+        self.assertEqual(breakdown["by_regime"]["TRENDING"]["rolling_realized_pnl"], 2)
+        self.assertEqual(breakdown["by_regime"]["UNKNOWN"]["total_trades"], 1)
+
     def test_performance_and_adaptive_history_are_persisted(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             original_files = (
@@ -29,22 +64,22 @@ class LearningObservabilityTests(unittest.TestCase):
             adaptive_learning.TRAINING_HISTORY_FILE = os.path.join(temp_dir, "training.json")
             try:
                 tracker = adaptive_learning.PerformanceTracker()
-                for index in range(20):
+                for index in range(50):
                     tracker.record_trade(
                         "BTC/USDT",
                         "LONG",
                         100,
                         101,
-                        1 if index < 16 else -1,
-                        0.01 if index < 16 else -0.01,
+                        1 if index < 40 else -1,
+                        0.01 if index < 40 else -0.01,
                         mode="paper",
                         event="close",
                     )
                 tracker.record_equity_snapshot(1000)
                 tracker.record_equity_snapshot(1010)
                 summary = tracker.get_performance_summary()
-                self.assertEqual(summary["paper_trades"], 20)
-                self.assertEqual(summary["sample_status"], "provisional")
+                self.assertEqual(summary["paper_trades"], 50)
+                self.assertEqual(summary["sample_status"], "measured")
                 self.assertGreater(summary["profit_factor"], 1)
 
                 tuner = adaptive_learning.AdaptiveParameterTuner(tracker)
@@ -54,13 +89,70 @@ class LearningObservabilityTests(unittest.TestCase):
                 self.assertEqual(history[0]["regime"], "TRENDING")
                 self.assertIn("risk_factor", history[0]["params"])
                 durable_history = adaptive_learning.load_paper_training_history()
-                self.assertEqual(len(durable_history["trades"]), 20)
+                self.assertEqual(len(durable_history["trades"]), 50)
             finally:
                 (
                     adaptive_learning.PERFORMANCE_FILE,
                     adaptive_learning.ADAPTIVE_PARAMS_FILE,
                     adaptive_learning.ADAPTIVE_HISTORY_FILE,
                     adaptive_learning.TRAINING_HISTORY_FILE,
+                ) = original_files
+
+    def test_adaptive_tuner_waits_for_a_minimum_sample(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            original_files = (
+                adaptive_learning.PERFORMANCE_FILE,
+                adaptive_learning.ADAPTIVE_PARAMS_FILE,
+                adaptive_learning.ADAPTIVE_HISTORY_FILE,
+            )
+            adaptive_learning.PERFORMANCE_FILE = os.path.join(temp_dir, "performance.json")
+            adaptive_learning.ADAPTIVE_PARAMS_FILE = os.path.join(temp_dir, "params.json")
+            adaptive_learning.ADAPTIVE_HISTORY_FILE = os.path.join(temp_dir, "history.json")
+            try:
+                tracker = adaptive_learning.PerformanceTracker()
+                tuner = adaptive_learning.AdaptiveParameterTuner(tracker)
+                before = tuner.get_current_params()
+                self.assertEqual(tuner.tune("TRENDING"), before)
+                self.assertEqual(adaptive_learning.load_adaptive_history(), [])
+            finally:
+                (
+                    adaptive_learning.PERFORMANCE_FILE,
+                    adaptive_learning.ADAPTIVE_PARAMS_FILE,
+                    adaptive_learning.ADAPTIVE_HISTORY_FILE,
+                ) = original_files
+
+    def test_adaptive_tuner_restores_trade_checkpoint_after_restart(self):
+        original_files = (
+            adaptive_learning.ADAPTIVE_PARAMS_FILE,
+            adaptive_learning.ADAPTIVE_HISTORY_FILE,
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            adaptive_learning.ADAPTIVE_PARAMS_FILE = os.path.join(temp_dir, "params.json")
+            adaptive_learning.ADAPTIVE_HISTORY_FILE = os.path.join(temp_dir, "history.json")
+            with open(adaptive_learning.ADAPTIVE_HISTORY_FILE, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "history": [
+                            {
+                                "timestamp": 100.0,
+                                "performance": {"total_trades": 50},
+                            }
+                        ]
+                    },
+                    handle,
+                )
+            try:
+                tuner = adaptive_learning.AdaptiveParameterTuner(
+                    adaptive_learning.PerformanceTracker()
+                )
+                self.assertEqual(tuner.last_tune_trade_count, 50)
+                with mock.patch.object(adaptive_learning.time, "time", return_value=1_000.0):
+                    self.assertFalse(tuner.should_tune(59))
+                    self.assertTrue(tuner.should_tune(60))
+            finally:
+                (
+                    adaptive_learning.ADAPTIVE_PARAMS_FILE,
+                    adaptive_learning.ADAPTIVE_HISTORY_FILE,
                 ) = original_files
 
     def test_paper_readiness_requires_a_long_and_diverse_sample(self):
@@ -131,9 +223,10 @@ class LearningObservabilityTests(unittest.TestCase):
         ]
         ml_health = {
             "model_trained": True,
+            "model_schema_version": 3,
             "updated_at": now - 30,
             "symbols": {
-                symbol: {"samples": 60, "accuracy": 0.60}
+                symbol: {"samples": 60, "accuracy": 0.60, "brier_score": 0.20}
                 for symbol in symbols
             },
         }
@@ -166,6 +259,8 @@ class LearningObservabilityTests(unittest.TestCase):
                 with open(ml_model.ML_HEALTH_FILE, encoding="utf-8") as handle:
                     payload = json.load(handle)
                 self.assertEqual(payload["symbols"]["BTC/USDT"]["samples"], 1)
+                self.assertIn("brier_score", payload["symbols"]["BTC/USDT"])
+                self.assertIn("log_loss", payload["symbols"]["BTC/USDT"])
                 self.assertEqual(payload["top_features"][0]["name"], "rsi_lag0")
             finally:
                 ml_model.ML_HEALTH_FILE = original_file
@@ -185,6 +280,7 @@ class LearningObservabilityTests(unittest.TestCase):
             with open(ml_model.ML_HEALTH_FILE, "w", encoding="utf-8") as handle:
                 json.dump(
                     {
+                        "model_schema_version": ml_model.MODEL_SCHEMA_VERSION,
                         "symbols": {
                             "BTC/USDT": {
                                 "samples": 50,
@@ -202,6 +298,40 @@ class LearningObservabilityTests(unittest.TestCase):
                 self.assertEqual(tracker.total_count, 50)
                 self.assertEqual(tracker.correct_count, 30)
                 self.assertAlmostEqual(tracker.get_accuracy(), 0.60)
+            finally:
+                ml_model.ML_HEALTH_FILE = original_file
+                ml_model.accuracy_trackers.clear()
+                ml_model.accuracy_trackers.update(original_trackers)
+
+    def test_ml_probability_evidence_survives_restart_without_synthetic_scores(self):
+        original_file = ml_model.ML_HEALTH_FILE
+        original_trackers = ml_model.accuracy_trackers.copy()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ml_model.ML_HEALTH_FILE = os.path.join(temp_dir, "ml_health.json")
+            try:
+                tracker = ml_model.OnlineAccuracyTracker()
+                tracker.record_prediction(0.9, "source-up", "target-up", "TRENDING")
+                tracker.record_actual(0.02, "target-up", "source-up")
+                tracker.record_prediction(0.1, "source-down", "target-down", "TRENDING")
+                tracker.record_actual(-0.02, "target-down", "source-down")
+                ml_model.accuracy_trackers.clear()
+                ml_model.accuracy_trackers["BTC/USDT"] = tracker
+                expected_brier = tracker.get_brier_score()
+                expected_log_loss = tracker.get_log_loss()
+                payload = ml_model.get_ml_health_snapshot(
+                    now=123.0,
+                    include_history=True,
+                )
+                with open(ml_model.ML_HEALTH_FILE, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle)
+
+                ml_model.accuracy_trackers.clear()
+                ml_model._load_persisted_accuracy_trackers()
+                restored = ml_model.get_accuracy_tracker("BTC/USDT")
+                self.assertEqual(restored.total_count, 2)
+                self.assertAlmostEqual(restored.get_brier_score(), expected_brier)
+                self.assertAlmostEqual(restored.get_log_loss(), expected_log_loss)
+                self.assertEqual(restored.get_regime_stats()["TRENDING"]["samples"], 2)
             finally:
                 ml_model.ML_HEALTH_FILE = original_file
                 ml_model.accuracy_trackers.clear()
@@ -253,6 +383,42 @@ class LearningObservabilityTests(unittest.TestCase):
         )
         self.assertFalse(approved)
         self.assertIn("bất đồng", reason)
+
+    def test_analyst_fails_closed_when_ml_reliability_fields_are_missing(self):
+        frame = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2026-01-01", periods=3, freq="5min"),
+                "open": [100.0, 101.0, 102.0],
+                "high": [101.0, 102.0, 103.0],
+                "low": [99.0, 100.0, 101.0],
+                "close": [100.0, 101.0, 102.0],
+                "volume": [1000.0, 1000.0, 1000.0],
+            }
+        )
+        with (
+            mock.patch.object(agents, "predict_next_candle", return_value={"prob": 0.8, "confidence": 0.9}),
+            mock.patch.object(agents.strategy, "check_macro_trend", return_value="UPTREND"),
+            mock.patch.object(
+                agents.strategy,
+                "check_buy_sell_signals",
+                return_value={"signal": "BUY", "atr": 1.0, "quality": "HIGH", "vol_ratio": 2.0},
+            ),
+            mock.patch.object(
+                agents,
+                "get_market_regime_snapshot",
+                return_value={"regime": "TRENDING"},
+            ),
+            mock.patch.object(
+                agents,
+                "get_context_penalty",
+                return_value={"penalty": 0.0, "matches": 0, "symbol": "BTC/USDT"},
+            ),
+        ):
+            result = agents.AnalystAgent().analyze(
+                "BTC/USDT", frame, frame, 70, market_regime={"regime": "TRENDING"}
+            )
+        self.assertEqual(result["signal"], "HOLD")
+        self.assertEqual(result["rejection_reason"], "ml_regime_unreliable")
 
     def test_rate_limit_uses_a_bounded_fail_closed_circuit(self):
         class FakeCompletions:
@@ -389,6 +555,13 @@ class LearningObservabilityTests(unittest.TestCase):
         self.assertIn("providers", payload["learning"]["ai_providers"])
         self.assertIn("policy", payload["learning"])
         self.assertIn("dqn", payload["learning"])
+        self.assertIn("dqn_hold", payload["learning"])
+        self.assertIn("optimization", payload["learning"])
+        self.assertIn("decision_funnel", payload["learning"])
+        self.assertIn("shadow", payload["learning"])
+        self.assertIn("evidence_coverage", payload["learning"]["shadow"])
+        self.assertIn("adaptive_validation", payload["learning"])
+        self.assertIn("heartbeat", payload["learning"])
         self.assertIn("paper_readiness", payload["learning"])
 
     def test_dashboard_locks_external_ai_strategy_mutation(self):
@@ -436,11 +609,13 @@ class LearningObservabilityTests(unittest.TestCase):
         exchange = PrivateBalanceProbe()
         original_paper_mode = main.PAPER_TRADING
         original_total_pnl = main.get_total_pnl
+        original_unrealized = main._paper_unrealized_pnl
         original_cache = main._balance_cache.copy()
         original_cache_time = main._balance_cache_time.copy()
         try:
             main.PAPER_TRADING = True
             main.get_total_pnl = lambda: 24.0
+            main._paper_unrealized_pnl = lambda: 0.0
             main._balance_cache.clear()
             main._balance_cache_time.clear()
             self.assertEqual(main.get_balance(exchange, "spot"), 1024.0)
@@ -448,6 +623,7 @@ class LearningObservabilityTests(unittest.TestCase):
         finally:
             main.PAPER_TRADING = original_paper_mode
             main.get_total_pnl = original_total_pnl
+            main._paper_unrealized_pnl = original_unrealized
             main._balance_cache.clear()
             main._balance_cache.update(original_cache)
             main._balance_cache_time.clear()

@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -22,9 +23,11 @@ class PartialFillExchange:
     def __init__(self, fill_ratio=0.4):
         self.fill_ratio = fill_ratio
         self.calls = 0
+        self.last_params = None
 
     def create_market_order(self, _symbol, _side, amount, params=None):
         self.calls += 1
+        self.last_params = params
         return {"filled": amount * self.fill_ratio, "status": "closed", "params": params}
 
 
@@ -66,16 +69,73 @@ def candle_frame(rows=100):
 
 
 class ExecutionAndMlSafetyTests(unittest.TestCase):
+    def test_direct_order_metrics_failure_does_not_obscure_the_result(self):
+        completed = agents.OrderExecutionResult(2.0, 2.0, complete=True)
+
+        with (
+            mock.patch.object(main, "_place_real_order_safe", return_value=completed) as place,
+            mock.patch.object(
+                main.runtime_metrics, "record_execution", side_effect=RuntimeError("metrics unavailable")
+            ),
+        ):
+            result = main.place_real_order(
+                "exchange", "BTC/USDT", "buy", 2.0, "future", reduce_only=True
+            )
+
+        self.assertIs(result, completed)
+        place.assert_called_once_with(
+            "exchange", "BTC/USDT", "buy", 2.0, "future", True
+        )
+
+    def test_order_metrics_failure_does_not_obscure_a_completed_order(self):
+        exchange = PartialFillExchange(fill_ratio=1.0)
+
+        with mock.patch.object(
+            agents.runtime_metrics, "record_execution", side_effect=RuntimeError("metrics unavailable")
+        ):
+            result = agents.ExecutionerAgent().execute_twap_order(
+                exchange, "BTC/USDT", "buy", 2, "future", chunks=1
+            )
+
+        self.assertTrue(result.complete)
+        self.assertEqual(exchange.calls, 1)
+
+    def test_arbitrage_state_keeps_valid_leg_when_other_amount_is_invalid(self):
+        spot_amount, future_amount = arbitrage_bot._amounts_from_state(
+            {"spot_amount": 1.25, "future_amount": float("nan")}
+        )
+
+        self.assertEqual(spot_amount, 1.25)
+        self.assertEqual(future_amount, 0.0)
+
+    def test_futures_reduce_only_reaches_exchange_order_params(self):
+        exchange = PartialFillExchange(fill_ratio=1.0)
+
+        result = agents.ExecutionerAgent().execute_twap_order(
+            exchange, "BTC/USDT", "sell", 2, "future", chunks=1, reduce_only=True
+        )
+
+        self.assertTrue(result.complete)
+        self.assertEqual(exchange.calls, 1)
+        self.assertEqual(exchange.last_params, {"positionSide": "BOTH", "reduceOnly": True})
+
     def test_partial_exchange_fill_is_not_reported_as_complete(self):
         exchange = PartialFillExchange()
-        result = agents.ExecutionerAgent().execute_twap_order(
-            exchange, "BTC/USDT", "buy", 10, "future", chunks=1
-        )
+        with mock.patch.object(agents.runtime_metrics, "record_latency") as record_latency:
+            result = agents.ExecutionerAgent().execute_twap_order(
+                exchange, "BTC/USDT", "buy", 10, "future", chunks=1
+            )
 
         self.assertEqual(exchange.calls, 1)
         self.assertAlmostEqual(result.submitted_amount, 4.0)
         self.assertFalse(result.complete)
         self.assertIn("filled", result.error.lower())
+        self.assertTrue(
+            any(
+                call.args[0] == "order" and call.kwargs.get("status") == "partial"
+                for call in record_latency.call_args_list
+            )
+        )
 
     def test_open_order_without_a_reported_fill_fails_closed(self):
         result = agents.OrderExecutionResult.from_exchange_order(
@@ -260,13 +320,16 @@ class ExecutionAndMlSafetyTests(unittest.TestCase):
         original_predictions = ml_model.latest_predictions.copy()
         original_persist = ml_model._persist_ml_health
         frame = candle_frame()
-        next_row = frame.iloc[[-1]].copy()
-        next_row["timestamp"] = next_row["timestamp"] + pd.Timedelta(minutes=5)
-        next_row["open"] += 0.2
-        next_row["high"] += 0.2
-        next_row["low"] += 0.2
-        next_row["close"] += 0.2
-        extended_frame = pd.concat([frame, next_row], ignore_index=True)
+        future_rows = []
+        for step in range(1, 4):
+            next_row = frame.iloc[[-1]].copy()
+            next_row["timestamp"] = next_row["timestamp"] + pd.Timedelta(minutes=5 * step)
+            next_row["open"] += 0.2 * step
+            next_row["high"] += 0.2 * step
+            next_row["low"] += 0.2 * step
+            next_row["close"] += 0.2 * step
+            future_rows.append(next_row)
+        extended_frame = pd.concat([frame, *future_rows], ignore_index=True)
         try:
             ml_model.global_models = [FixedProbabilityModel() for _ in range(3)]
             ml_model.global_scaler = IdentityScaler()
@@ -294,11 +357,28 @@ class ExecutionAndMlSafetyTests(unittest.TestCase):
             ml_model.latest_predictions.update(original_predictions)
             ml_model._persist_ml_health = original_persist
 
+    def test_ml_target_uses_forward_net_return_and_keeps_latest_label_unknown(self):
+        frame = candle_frame()
+        features, targets, _names = ml_model._prepare_features(frame)
+        self.assertEqual(features.index[-1], frame.index[-2])
+        self.assertTrue(np.isnan(targets.loc[frame.index[-2]]))
+        self.assertIn(int(targets.loc[frame.index[40]]), (0, 1))
+        self.assertIn("atr_pct_lag0", features.columns)
+        self.assertIn("vwap_distance_pct_lag1", features.columns)
+        self.assertEqual(ml_model.MODEL_SCHEMA_VERSION, 4)
+
+    def test_ml_probability_metrics_measure_calibration(self):
+        tracker = ml_model.OnlineAccuracyTracker()
+        tracker.record_prediction(0.9, "source", "target")
+        tracker.record_actual(0.02, "target", "source")
+        self.assertAlmostEqual(tracker.get_brier_score(), 0.01)
+        self.assertLess(tracker.get_log_loss(), 0.2)
+
     def test_shared_ml_model_accepts_a_new_candle_from_each_symbol(self):
         class RecordingModel:
             def __init__(self):
                 self.calls = 0
-                self.coef_ = np.ones((1, 18))
+                self.coef_ = np.ones((1, 64))
 
             def partial_fit(self, _features, _targets, **_kwargs):
                 self.calls += 1
@@ -353,12 +433,13 @@ class ExecutionAndMlSafetyTests(unittest.TestCase):
         model = MLPClassifier(
             hidden_layer_sizes=(4,), max_iter=1, random_state=1, warm_start=True
         )
+        feature_count = ml_model._prepare_features(candle_frame())[0].shape[1]
         initial_features = np.array(
             [
-                np.full(18, 0.0),
-                np.full(18, 1.0),
-                np.full(18, 2.0),
-                np.full(18, 3.0),
+                np.full(feature_count, 0.0),
+                np.full(feature_count, 1.0),
+                np.full(feature_count, 2.0),
+                np.full(feature_count, 3.0),
             ]
         )
         model.partial_fit(initial_features, np.array([0, 1, 0, 1]), classes=np.array([0, 1]))
@@ -398,7 +479,7 @@ class ExecutionAndMlSafetyTests(unittest.TestCase):
     def test_first_ml_prediction_uses_the_symbol_training_cursor(self):
         class RecordingModel:
             def __init__(self):
-                self.coef_ = np.ones((1, 18))
+                self.coef_ = np.ones((1, 64))
 
             def partial_fit(self, _features, _targets, **_kwargs):
                 return self
@@ -512,6 +593,64 @@ class ExecutionAndMlSafetyTests(unittest.TestCase):
         }
         tickers = {"BTC/USDT": {"last": 100}, "ETH/USDT": {"last": 50}}
         self.assertEqual(arbitrage_bot._reserved_spot_usdt(active_arbitrage, tickers), 350)
+
+    def test_arbitrage_reserves_all_cash_when_an_active_spot_leg_has_no_price(self):
+        active_arbitrage = {
+            "BTC/USDT": {"spot_amount": 2, "future_amount": 2},
+        }
+
+        reserved = arbitrage_bot._reserved_spot_usdt(active_arbitrage, {})
+
+        self.assertEqual(reserved, float("inf"))
+        self.assertEqual(max(0.0, 1_000.0 - reserved), 0.0)
+
+    def test_arbitrage_close_is_reduce_only_and_persists_partial_future_fill(self):
+        class RecordingExecutioner:
+            def __init__(self):
+                self.calls = []
+
+            def execute_twap_order(self, exchange, symbol, side, amount, market_type, **kwargs):
+                self.calls.append((exchange, symbol, side, amount, market_type, kwargs))
+                submitted = amount if market_type == "spot" else amount / 2
+                return agents.OrderExecutionResult(
+                    requested_amount=amount, submitted_amount=submitted, complete=False
+                )
+
+        executioner = RecordingExecutioner()
+        active_arbitrage = {
+            "BTC/USDT": {"entry_funding": 0.001, "spot_amount": 2.0, "future_amount": 2.0}
+        }
+
+        closed = arbitrage_bot._close_arbitrage_pair(
+            executioner, "spot-exchange", "future-exchange", "BTC/USDT",
+            active_arbitrage["BTC/USDT"], active_arbitrage,
+        )
+
+        self.assertFalse(closed)
+        self.assertEqual(active_arbitrage["BTC/USDT"]["spot_amount"], 0.0)
+        self.assertEqual(active_arbitrage["BTC/USDT"]["future_amount"], 1.0)
+        future_call = next(call for call in executioner.calls if call[4] == "future")
+        self.assertTrue(future_call[5]["reduce_only"])
+
+    def test_partial_arbitrage_close_pauses_new_pair_opening(self):
+        class PartialCloseExecutioner:
+            def execute_twap_order(self, _exchange, _symbol, _side, amount, market_type, **_kwargs):
+                submitted = amount if market_type == "spot" else amount / 2
+                return agents.OrderExecutionResult(
+                    requested_amount=amount, submitted_amount=submitted, complete=False
+                )
+
+        active_arbitrage = {
+            "BTC/USDT": {"entry_funding": 0.001, "spot_amount": 2.0, "future_amount": 2.0}
+        }
+
+        resolved = arbitrage_bot._maintain_arbitrage_pair(
+            PartialCloseExecutioner(), "spot-exchange", "future-exchange", "BTC/USDT",
+            active_arbitrage["BTC/USDT"], active_arbitrage, funding_rate=0.0,
+        )
+
+        self.assertFalse(resolved)
+        self.assertEqual(active_arbitrage["BTC/USDT"]["future_amount"], 1.0)
 
     def test_strategy_validation_requires_the_runtime_contract(self):
         valid, reason = skynet.validate_strategy_code(

@@ -4,7 +4,6 @@ import collections
 import json
 import logging
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -16,10 +15,13 @@ from flask import Flask, jsonify, render_template, request
 
 from adaptive_learning import (
     get_paper_readiness_snapshot,
+    get_adaptive_validation_snapshot,
     summarize_performance,
+    summarize_performance_breakdown,
 )
 from config import (
     EXTERNAL_AI_ENABLED,
+    EFFECTIVE_MAX_LEVERAGE,
     SKYNET_EVOLUTION_ENABLED,
     LIVE_TRADING_ACKNOWLEDGED,
     MAX_LEVERAGE,
@@ -30,6 +32,8 @@ from config import (
     get_learning_policy_status,
 )
 from skynet import run_skynet_evolution, validate_strategy_code
+from instance_lock import remove_heartbeat
+from shadow_ledger import get_shadow_snapshot
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +43,8 @@ app = Flask(__name__)
 
 BOT_PID_FILE = os.path.join(BASE_DIR, ".bot.pid")
 ARBITRAGE_PID_FILE = os.path.join(BASE_DIR, ".arbitrage.pid")
+HEARTBEAT_FILE = os.path.join(BASE_DIR, "bot_heartbeat.json")
+HEARTBEAT_MAX_AGE_SECONDS = 90
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 bot_process = None
 arbitrage_process = None
@@ -124,7 +130,25 @@ def _pid_is_running(pid):
             text=True,
             check=False,
         )
-        return result.returncode == 0 and f'"{pid}"' in result.stdout
+        if result.returncode == 0:
+            return f'"{pid}"' in result.stdout
+        # Some managed Windows sessions deny tasklist/WMI access even for a
+        # process owned by the same user. Fall back to a read-only handle
+        # probe so a fresh bot heartbeat is not reported as stale.
+        tasklist_output = f"{result.stdout}\n{result.stderr}".lower()
+        if "access denied" not in tasklist_output:
+            return False
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            kernel32.CloseHandle(handle)
+            return True
+        except (AttributeError, OSError, TypeError, ValueError):
+            return False
     try:
         os.kill(pid, 0)
     except OSError:
@@ -157,21 +181,40 @@ def _pid_matches_script(pid, script_name):
             )
     except (OSError, ValueError):
         return False
-    script_pattern = re.compile(
-        r"(?:^|[\s\"'/\\\\])"
-        + re.escape(os.path.basename(script_name))
-        + r"(?=$|[\s\"'])",
-        re.IGNORECASE,
+    if result.returncode != 0:
+        return False
+    command_line = os.path.normcase((result.stdout or "").replace("/", "\\"))
+    expected_path = os.path.normcase(
+        os.path.abspath(os.path.join(BASE_DIR, script_name)).replace("/", "\\")
     )
-    return result.returncode == 0 and bool(script_pattern.search(result.stdout or ""))
+    # Match the exact project path. A basename-only match can accidentally
+    # manage an unrelated process such as C:\\other-project\\main.py.
+    return expected_path in command_line
+
+
+def _heartbeat_process_running():
+    """Use a fresh bot heartbeat as a safe fallback after dashboard restarts."""
+    heartbeat = load_json(HEARTBEAT_FILE, {})
+    if not isinstance(heartbeat, dict) or heartbeat.get("status") != "running":
+        return False
+    try:
+        pid = int(heartbeat.get("pid"))
+        updated_at = float(heartbeat.get("updated_at"))
+    except (TypeError, ValueError):
+        return False
+    age = time.time() - updated_at
+    return 0 <= age <= HEARTBEAT_MAX_AGE_SECONDS and _pid_is_running(pid)
 
 
 def _managed_process_running(process, pid_file, script_name):
-    return _is_running(process) or _pid_matches_script(_read_pid(pid_file), script_name)
+    if _is_running(process) or _pid_matches_script(_read_pid(pid_file), script_name):
+        return True
+    return script_name == "main.py" and _heartbeat_process_running()
 
 
 def _spawn(script_name):
-    return subprocess.Popen([sys.executable, script_name], cwd=BASE_DIR)
+    script_path = os.path.abspath(os.path.join(BASE_DIR, script_name))
+    return subprocess.Popen([sys.executable, script_path], cwd=BASE_DIR)
 
 
 def _stop_process(process, pid_file, script_name):
@@ -200,6 +243,8 @@ def _stop_process(process, pid_file, script_name):
         elif pid:
             logging.warning("Ignoring stale or mismatched PID %s in %s", pid, pid_file)
     _clear_pid(pid_file)
+    if script_name == "main.py":
+        remove_heartbeat(HEARTBEAT_FILE)
     return None
 
 
@@ -231,7 +276,7 @@ def _normalized_settings(payload):
     if spot == futures:
         raise ValueError("Choose exactly one trading market: Spot or Futures.")
     try:
-        leverage = max(1, min(MAX_LEVERAGE, int(payload.get("leverage", 10))))
+        leverage = max(1, min(EFFECTIVE_MAX_LEVERAGE, int(payload.get("leverage", 10))))
     except (TypeError, ValueError) as exc:
         raise ValueError("Leverage must be a whole number.") from exc
     return {"trade_spot": spot, "trade_futures": futures, "leverage": leverage}
@@ -250,7 +295,7 @@ def _settings_payload(settings):
     leverage_overview = get_futures_leverage_overview(SYMBOLS)
     return {
         **settings,
-        "max_leverage": MAX_LEVERAGE,
+        "max_leverage": EFFECTIVE_MAX_LEVERAGE,
         "futures_leverage_caps": {
             symbol: details["max_leverage"]
             for symbol, details in leverage_overview.items()
@@ -275,6 +320,106 @@ def _tail_log(limit=180):
         return []
 
 
+def _dashboard_runtime_metrics(payload):
+    """Keep dashboard metrics compact while retaining raw samples on disk."""
+    if not isinstance(payload, dict):
+        return {}
+    result = dict(payload)
+    latencies = payload.get("latencies", {})
+    if isinstance(latencies, dict):
+        result["latencies"] = {
+            str(stage): {
+                key: value for key, value in values.items() if key != "samples"
+            }
+            for stage, values in latencies.items()
+            if isinstance(values, dict)
+        }
+    return result
+
+
+def _dashboard_runtime_health(runtime, heartbeat, now=None, bot_running=None):
+    """Summarize whether the bot itself is healthy, not just the dashboard."""
+    now = time.time() if now is None else float(now)
+    runtime = runtime if isinstance(runtime, dict) else {}
+    heartbeat = heartbeat if isinstance(heartbeat, dict) else {}
+    reasons = []
+    status = "healthy"
+
+    def finite(value, default=None):
+        try:
+            value = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return value if value == value and abs(value) != float("inf") else default
+
+    heartbeat_updated = finite(heartbeat.get("updated_at"))
+    heartbeat_age = None if heartbeat_updated is None else now - heartbeat_updated
+    heartbeat_running = heartbeat.get("status") == "running"
+    if bot_running is False:
+        status = "critical"
+        reasons.append("Tiến trình main.py không còn chạy; dashboard vẫn có thể truy cập.")
+    if not heartbeat_running or heartbeat_age is None or heartbeat_age < 0 or heartbeat_age > HEARTBEAT_MAX_AGE_SECONDS:
+        status = "critical"
+        reasons.append("Heartbeat bot không còn mới hoặc bot không ở trạng thái running.")
+
+    runtime_updated = finite(runtime.get("updated_at"))
+    runtime_age = None if runtime_updated is None else now - runtime_updated
+    if runtime_age is None or runtime_age < 0 or runtime_age > 180:
+        if status != "critical":
+            status = "warning"
+        reasons.append("Số liệu runtime đã quá 3 phút chưa cập nhật.")
+
+    recent_errors = 0
+    errors = runtime.get("errors", [])
+    if isinstance(errors, list):
+        for item in errors:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("status", "")).lower() == "ok":
+                continue
+            error_time = finite(item.get("timestamp"))
+            if error_time is not None and 0 <= now - error_time <= 300:
+                recent_errors += 1
+    if recent_errors:
+        if status != "critical":
+            status = "warning"
+        reasons.append(f"Có {recent_errors} lỗi runtime trong 5 phút gần nhất.")
+
+    if not reasons:
+        reasons.append("Heartbeat và số liệu runtime đang được cập nhật bình thường.")
+    labels = {
+        "healthy": "Bình thường",
+        "warning": "Cần theo dõi",
+        "critical": "Cần xử lý",
+    }
+    return {
+        "status": status,
+        "label": labels[status],
+        "reasons": reasons[:4],
+        "heartbeat_age_seconds": round(max(0.0, heartbeat_age), 1) if heartbeat_age is not None else None,
+        "runtime_age_seconds": round(max(0.0, runtime_age), 1) if runtime_age is not None else None,
+        "recent_error_count": recent_errors,
+        "updated_at": now,
+    }
+
+
+def _dashboard_ml_health(payload):
+    """Keep persisted ML evidence private to the local health file."""
+    if not isinstance(payload, dict):
+        return {}
+    result = dict(payload)
+    symbols = payload.get("symbols", {})
+    if isinstance(symbols, dict):
+        result["symbols"] = {
+            str(symbol): {
+                key: value for key, value in values.items() if key != "history"
+            }
+            for symbol, values in symbols.items()
+            if isinstance(values, dict)
+        }
+    return result
+
+
 def _dashboard_payload():
     positions = load_json(os.path.join(BASE_DIR, "positions.json"), {})
     pnl = load_json(os.path.join(BASE_DIR, "pnl.json"), {})
@@ -287,8 +432,18 @@ def _dashboard_payload():
     adaptive_params = load_json(os.path.join(BASE_DIR, "adaptive_params.json"), {})
     ml_health = load_json(os.path.join(BASE_DIR, "ml_health.json"), {})
     dqn_health = load_json(os.path.join(BASE_DIR, "dqn_health.json"), {})
+    hold_learning = load_json(os.path.join(BASE_DIR, "dqn_hold_pending.json"), {})
+    optimization = load_json(os.path.join(BASE_DIR, "optimization_candidates.json"), {})
+    decision_stats = load_json(os.path.join(BASE_DIR, "decision_stats.json"), {})
+    shadow = get_shadow_snapshot(os.path.join(BASE_DIR, "shadow_ledger.json"))
+    runtime_metrics = _dashboard_runtime_metrics(
+        load_json(os.path.join(BASE_DIR, "runtime_metrics.json"), {})
+    )
+    risk_guard = load_json(os.path.join(BASE_DIR, "risk_guard_state.json"), {})
+    heartbeat = load_json(os.path.join(BASE_DIR, "bot_heartbeat.json"), {})
     ai_status = load_json(os.path.join(BASE_DIR, "ai_status.json"), {})
     readiness = get_paper_readiness_snapshot()
+    bot_running = _managed_process_running(bot_process, BOT_PID_FILE, "main.py")
     return {
         "mode": "paper" if PAPER_TRADING else "live",
         "positions": positions if isinstance(positions, dict) else {},
@@ -296,14 +451,32 @@ def _dashboard_payload():
         "logs": _tail_log(),
         "performance": {
             "summary": summary,
+            "breakdown": summarize_performance_breakdown(trades),
             "recent_trades": trades[-12:] if isinstance(trades, list) else [],
             "equity_curve": equity_curve[-80:] if isinstance(equity_curve, list) else [],
         },
         "learning": {
             "adaptive_params": adaptive_params if isinstance(adaptive_params, dict) else {},
             "adaptive_history": adaptive_history[-20:] if isinstance(adaptive_history, list) else [],
-            "ml": ml_health if isinstance(ml_health, dict) else {},
+            "adaptive_validation": get_adaptive_validation_snapshot(),
+            "ml": _dashboard_ml_health(ml_health),
             "dqn": dqn_health if isinstance(dqn_health, dict) else {},
+            "dqn_hold": {
+                "pending": len(hold_learning.get("pending", []))
+                if isinstance(hold_learning, dict) and isinstance(hold_learning.get("pending", []), list)
+                else 0,
+                "horizon": hold_learning.get("horizon", 3)
+                if isinstance(hold_learning, dict) else 3,
+            },
+            "optimization": optimization if isinstance(optimization, dict) else {},
+            "decision_funnel": decision_stats if isinstance(decision_stats, dict) else {},
+            "shadow": shadow if isinstance(shadow, dict) else {},
+            "runtime_metrics": runtime_metrics if isinstance(runtime_metrics, dict) else {},
+            "runtime_health": _dashboard_runtime_health(
+                runtime_metrics, heartbeat, bot_running=bot_running
+            ),
+            "risk_guard": risk_guard if isinstance(risk_guard, dict) else {},
+            "heartbeat": heartbeat if isinstance(heartbeat, dict) else {},
             "ai": ai_status if isinstance(ai_status, dict) else {},
             "ai_providers": get_ai_provider_status(),
             "policy": get_learning_policy_status(),

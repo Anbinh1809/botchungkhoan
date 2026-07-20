@@ -112,11 +112,42 @@ def get_eth_large_transactions():
     return "NORMAL"
 
 _network_activity = "NORMAL_ACTIVITY"
+_refresh_in_progress = False
 
 def get_whale_movements():
-    """Serialize the expensive cache refresh so parallel symbols do not stampede APIs."""
+    """Return cached whale context without blocking the trading decision path."""
+    global _refresh_in_progress
+    start_refresh = False
     with _whale_lock:
-        return _get_whale_movements_locked()
+        cached = (_whale_status, _network_activity)
+        if time.time() - _last_whale_check >= WHALE_CHECK_INTERVAL and not _refresh_in_progress:
+            _refresh_in_progress = True
+            start_refresh = True
+    if start_refresh:
+        threading.Thread(
+            target=_refresh_whale_movements,
+            name="whale-refresh",
+            daemon=True,
+        ).start()
+    return cached
+
+
+def _refresh_whale_movements():
+    """Refresh slow public on-chain sources in the background."""
+    global _refresh_in_progress, _last_whale_check, _whale_status, _network_activity
+    try:
+        status, activity = _get_whale_movements_locked()
+        with _whale_lock:
+            _whale_status = status
+            _network_activity = activity
+            _last_whale_check = time.time()
+    except Exception as exc:
+        logging.warning("Whale tracker refresh failed: %s", exc)
+        with _whale_lock:
+            _last_whale_check = time.time()
+    finally:
+        with _whale_lock:
+            _refresh_in_progress = False
 
 
 def _get_whale_movements_locked():

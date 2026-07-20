@@ -7,13 +7,23 @@ from collections import deque
 import json
 import os
 import logging
+import math
 import tempfile
 import time
+import threading
 
 
 DEFAULT_REPLAY_MEMORY_LIMIT = 50_000
 MIN_TRAIN_STEPS_FOR_INFERENCE = 100
 DQN_HEALTH_FILE = 'dqn_health.json'
+
+
+def _finite_float(value, default=0.0):
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return default
+    return numeric if math.isfinite(numeric) else default
 
 class DQNNetwork(nn.Module):
     def __init__(self, input_dim, output_dim):
@@ -37,10 +47,14 @@ class DQNAgent:
         model_path='dqn_model.pth',
         replay_memory_limit=DEFAULT_REPLAY_MEMORY_LIMIT,
         min_train_steps=MIN_TRAIN_STEPS_FOR_INFERENCE,
+        replay_path=None,
     ):
         self.state_dim = state_dim
         self.action_dim = action_dim
         self.model_path = model_path
+        self.replay_path = replay_path or os.path.join(
+            os.path.dirname(os.path.abspath(model_path)), 'dqn_replay.json'
+        )
         self.health_path = os.path.join(
             os.path.dirname(os.path.abspath(model_path)), DQN_HEALTH_FILE
         )
@@ -56,6 +70,7 @@ class DQNAgent:
         self.loss_fn = nn.MSELoss()
         
         self.memory = deque(maxlen=max(64, int(replay_memory_limit)))
+        self.memory_lock = threading.RLock()
         self.batch_size = 64
         self.gamma = 0.95
         self.epsilon = 1.0
@@ -63,8 +78,13 @@ class DQNAgent:
         self.epsilon_decay = 0.995
         self.train_step = 0
         self.min_train_steps = max(1, int(min_train_steps))
+        self.last_loss = 0.0
+        self.reward_sum = 0.0
+        self.reward_count = 0
+        self.observed_actions = [0] * self.action_dim
         
         self.load_model()
+        self._load_replay_memory()
         self._persist_health()
         
     def get_action_q_values(self, state):
@@ -81,7 +101,7 @@ class DQNAgent:
         self.policy_net.train()
         return q_values.cpu().numpy()[0]
         
-    def remember(self, state, action, reward, next_state, done):
+    def remember(self, state, action, reward, next_state, done, persist=True):
         try:
             state_array = np.asarray(state, dtype=np.float32).reshape(-1)
             next_state_array = np.asarray(next_state, dtype=np.float32).reshape(-1)
@@ -99,7 +119,14 @@ class DQNAgent:
             or action >= self.action_dim
         ):
             return False
-        self.memory.append((state_array, action, reward, next_state_array, bool(done)))
+        with self.memory_lock:
+            self.memory.append((state_array, action, reward, next_state_array, bool(done)))
+            self.observed_actions[action] += 1
+            self.reward_sum += reward
+            self.reward_count += 1
+            if persist:
+                self._persist_replay_memory()
+                self._persist_health()
         return True
 
     def is_ready_for_inference(self):
@@ -108,13 +135,76 @@ class DQNAgent:
 
     def get_health(self):
         return {
-            'mode': 'advisory',
+            'mode': 'advisory_contextual_bandit',
             'train_step': int(self.train_step),
             'min_train_steps': int(self.min_train_steps),
             'replay_samples': len(self.memory),
+            'replay_ready': len(self.memory) >= self.batch_size,
             'inference_ready': self.is_ready_for_inference(),
-            'updated_at': time.time(),
+            'epsilon': _finite_float(self.epsilon),
+            'last_loss': _finite_float(self.last_loss),
+            'mean_reward': (
+                _finite_float(self.reward_sum / self.reward_count)
+                if self.reward_count else 0.0
+            ),
+            'observed_actions': list(self.observed_actions),
+            'updated_at': _finite_float(time.time()),
         }
+
+    def _persist_replay_memory(self):
+        """Persist numeric replay samples so learning survives a restart."""
+        temp_path = None
+        try:
+            directory = os.path.dirname(os.path.abspath(self.replay_path))
+            os.makedirs(directory, exist_ok=True)
+            payload = [
+                {
+                    'state': state.tolist(),
+                    'action': int(action),
+                    'reward': float(reward),
+                    'next_state': next_state.tolist(),
+                    'done': bool(done),
+                }
+                for state, action, reward, next_state, done in self.memory
+            ]
+            fd, temp_path = tempfile.mkstemp(
+                dir=directory, prefix='.dqn-replay-', suffix='.json.tmp'
+            )
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                json.dump(payload, handle, ensure_ascii=False, allow_nan=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, self.replay_path)
+        except (OSError, TypeError, ValueError) as exc:
+            logging.warning("Could not persist DQN replay memory: %s", exc)
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.remove(temp_path)
+
+    def _load_replay_memory(self):
+        """Load only validated numeric samples from the durable replay file."""
+        if not os.path.exists(self.replay_path):
+            return
+        try:
+            with open(self.replay_path, 'r', encoding='utf-8') as handle:
+                payload = json.load(handle)
+            if not isinstance(payload, list):
+                return
+            for item in payload[-self.memory.maxlen:]:
+                if not isinstance(item, dict):
+                    continue
+                if self.remember(
+                    item.get('state'),
+                    item.get('action'),
+                    item.get('reward'),
+                    item.get('next_state'),
+                    item.get('done', True),
+                    persist=False,
+                ):
+                    continue
+            logging.info("Loaded %d persisted DQN replay samples.", len(self.memory))
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            logging.warning("Could not load DQN replay memory safely: %s", exc)
 
     def _persist_health(self):
         temp_path = None
@@ -124,8 +214,23 @@ class DQNAgent:
                 dir=directory, prefix='.dqn-health-', suffix='.json.tmp'
             )
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                json.dump(self.get_health(), handle, indent=2, ensure_ascii=False)
-            os.replace(temp_path, self.health_path)
+                json.dump(
+                    self.get_health(),
+                    handle,
+                    indent=2,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            for attempt in range(3):
+                try:
+                    os.replace(temp_path, self.health_path)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
         except (OSError, TypeError, ValueError) as exc:
             logging.warning("Could not persist DQN health: %s", exc)
         finally:
@@ -134,6 +239,7 @@ class DQNAgent:
         
     def train(self):
         if len(self.memory) < self.batch_size:
+            self._persist_health()
             return 0.0
             
         batch = random.sample(self.memory, self.batch_size)
@@ -157,6 +263,7 @@ class DQNAgent:
         self.optimizer.zero_grad()
         loss.backward()
         self.optimizer.step()
+        self.last_loss = float(loss.item())
         
         if self.epsilon > self.epsilon_min:
             self.epsilon *= self.epsilon_decay
@@ -179,6 +286,7 @@ class DQNAgent:
             fd, temp_path = tempfile.mkstemp(dir=directory, prefix='.dqn-', suffix='.pth.tmp')
             os.close(fd)
             torch.save({
+                'schema_version': 2,
                 'policy_net': self.policy_net.state_dict(),
                 'epsilon': self.epsilon,
                 'train_step': self.train_step,
@@ -195,6 +303,9 @@ class DQNAgent:
             try:
                 # Sử dụng weights_only=True để an toàn
                 checkpoint = torch.load(self.model_path, weights_only=True, map_location=self.device)
+                if int(checkpoint.get('schema_version', 1)) < 2:
+                    logging.info("Ignoring legacy DQN checkpoint; replay-aware training will restart safely.")
+                    return
                 self.policy_net.load_state_dict(checkpoint['policy_net'])
                 self.target_net.load_state_dict(self.policy_net.state_dict())
                 self.epsilon = checkpoint.get('epsilon', self.epsilon_min)

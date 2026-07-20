@@ -117,6 +117,9 @@ class RAGMemory:
             'rsi': _finite_number(rsi, 50.0),
             'macd_line': _finite_number(macd_line),
             'macd_signal': _finite_number(macd_signal),
+            'rsi_bucket': int(min(9, max(0, _finite_number(rsi, 50.0) // 10))),
+            'macd_direction': 1 if _finite_number(macd_line) >= _finite_number(macd_signal) else -1,
+            'outcome': 'loss',
             'lesson': lesson,
             'timestamp': time.time(),
         }
@@ -185,6 +188,43 @@ class RAGMemory:
             results.append(f"- [{m.get('symbol', 'UNK')}] {m.get('lesson', '')}")
             
         return "\n".join(results)
+
+    def get_context_penalty(self, symbol, rsi, macd_line, macd_signal):
+        """Return a bounded numeric penalty for repeated losses in this context."""
+        symbol = str(symbol or '').upper()
+        rsi_value = _finite_number(rsi, 50.0)
+        macd_value = _finite_number(macd_line)
+        signal_value = _finite_number(macd_signal)
+        rsi_bucket = int(min(9, max(0, rsi_value // 10)))
+        macd_direction = 1 if macd_value >= signal_value else -1
+
+        with self._lock:
+            candidates = [
+                memory for memory in self.memories[-MEMORY_LIMIT:]
+                if isinstance(memory, dict)
+                and str(memory.get('symbol', '')).upper() == symbol
+            ]
+
+        matches = 0
+        for memory in candidates:
+            try:
+                stored_bucket = memory.get('rsi_bucket')
+                if stored_bucket is None:
+                    stored_bucket = int(min(9, max(0, _finite_number(memory.get('rsi'), 50.0) // 10)))
+                stored_direction = memory.get('macd_direction')
+                if stored_direction is None:
+                    stored_direction = 1 if _finite_number(memory.get('macd_line')) >= _finite_number(memory.get('macd_signal')) else -1
+                if abs(int(stored_bucket) - rsi_bucket) <= 1 and int(stored_direction) == macd_direction:
+                    matches += 1
+            except (TypeError, ValueError, OverflowError):
+                continue
+
+        penalty = min(0.25, matches * 0.05)
+        return {
+            'penalty': round(penalty, 4),
+            'matches': matches,
+            'symbol': symbol,
+        }
 
 _rag_memory = RAGMemory()
 
@@ -272,3 +312,8 @@ def get_recent_lessons(rsi, macd_line, macd_signal):
     RAG Memory: Tìm các bài học trong quá khứ có bối cảnh kỹ thuật giống nhất với hiện tại.
     """
     return _rag_memory.get_similar_lessons(rsi, macd_line, macd_signal, top_n=3)
+
+
+def get_context_penalty(symbol, rsi, macd_line, macd_signal):
+    """Expose a numeric, bounded memory signal for deterministic risk sizing."""
+    return _rag_memory.get_context_penalty(symbol, rsi, macd_line, macd_signal)

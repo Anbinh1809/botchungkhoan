@@ -1,6 +1,6 @@
 {
-  "atr_sl_mult": 1.0001,
-  "atr_tp_mult": 1.5001,
-  "rsi_thresh": 65.0001,
-  "risk_factor": 0.9867
+  "atr_sl_mult": 1.6977,
+  "atr_tp_mult": 2.8181,
+  "rsi_thresh": 73.9204,
+  "risk_factor": 0.7193
 }

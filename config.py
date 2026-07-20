@@ -29,12 +29,28 @@ def _env_flag(name, default=False):
     return value.strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
+def _env_float(name, default):
+    try:
+        value = float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+    return value if math.isfinite(value) else float(default)
+
+
+# Bound exchange calls so one unavailable endpoint cannot stall the scan loop.
+EXCHANGE_TIMEOUT_MS = max(
+    3_000,
+    min(30_000, int(_env_float('EXCHANGE_TIMEOUT_MS', 10_000))),
+)
+
+
 # External LLM providers must never be on the critical trading path.  The bot
 # can still learn locally through its ML and DQN components while this remains
 # disabled.
 EXTERNAL_AI_ENABLED = _env_flag('EXTERNAL_AI_ENABLED', False)
 DQN_DECISION_MODE = 'advisory'
 SKYNET_EVOLUTION_ENABLED = _env_flag('SKYNET_EVOLUTION_ENABLED', False)
+DCA_ENABLED = _env_flag('DCA_ENABLED', False)
 
 # Trí Tuệ Nhân Tạo Sinh Tạo (Groq Llama 3) - Băng chuyền xoay vòng API Key
 raw_keys = os.getenv('GROQ_API_KEYS', os.getenv('GROQ_API_KEY', ''))
@@ -364,7 +380,21 @@ def get_learning_policy_status():
         "external_ai_enabled": EXTERNAL_AI_ENABLED,
         "local_ml_enabled": True,
         "dqn_mode": DQN_DECISION_MODE,
+        "dqn_hold_learning": "deferred_closed_candle",
         "adaptive_learning_enabled": True,
+        "optimizer_mode": "walk_forward_manual_review",
+        "optimizer_fold_gate": "positive_out_of_sample_folds>=50%",
+        "portfolio_correlation_mode": "size_reduction_only",
+        "risk_guard": {
+            "max_daily_loss": MAX_DAILY_LOSS,
+            "max_equity_drawdown_pct": MAX_EQUITY_DRAWDOWN_PCT,
+            "max_consecutive_losses": MAX_CONSECUTIVE_LOSSES,
+            "max_portfolio_risk_pct": MAX_PORTFOLIO_RISK_PCT,
+        },
+        "liquidity_filter": {
+            "min_avg_quote_volume_usdt": MIN_AVG_QUOTE_VOLUME_USDT,
+            "lookback_candles": LIQUIDITY_LOOKBACK_CANDLES,
+        },
         "strategy_evolution_mode": (
             "manual_external_review" if SKYNET_EVOLUTION_ENABLED else "disabled"
         ),
@@ -382,8 +412,29 @@ MACRO_TIMEFRAME = '1h'
 # VD: 1% × 20x = 20% account exposure/lệnh trước adaptive sizing.
 RISK_PER_TRADE_PCT = 0.01   # 1% margin per trade before adaptive sizing
 MAX_DAILY_LOSS = 50.0   
+MAX_EQUITY_DRAWDOWN_PCT = max(0.01, min(0.50, _env_float('MAX_EQUITY_DRAWDOWN_PCT', 0.08)))
+MAX_CONSECUTIVE_LOSSES = max(2, min(20, int(_env_float('MAX_CONSECUTIVE_LOSSES', 5))))
+MAX_PORTFOLIO_RISK_PCT = max(0.01, min(0.25, _env_float('MAX_PORTFOLIO_RISK_PCT', 0.04)))
+# A coin must show enough recent quote turnover before it can generate a new
+# entry.  This protects the strategy from thin books while leaving existing
+# positions free to be managed and closed.
+MIN_AVG_QUOTE_VOLUME_USDT = max(
+    0.0, _env_float('MIN_AVG_QUOTE_VOLUME_USDT', 250_000.0)
+)
+LIQUIDITY_LOOKBACK_CANDLES = max(
+    4, min(48, int(_env_float('LIQUIDITY_LOOKBACK_CANDLES', 12)))
+)
 BINANCE_FUTURES_MAX_LEVERAGE = 125
 MAX_LEVERAGE = BINANCE_FUTURES_MAX_LEVERAGE
+# Entry quality is measured after conservative fees and slippage.
+ENTRY_ROUND_TRIP_COST_PCT = max(0.0, _env_float('ENTRY_ROUND_TRIP_COST_PCT', 0.004))
+ENTRY_SLIPPAGE_PCT = max(0.0, _env_float('ENTRY_SLIPPAGE_PCT', 0.001))
+ENTRY_MIN_EXPECTED_VALUE_PCT = max(0.0, _env_float('ENTRY_MIN_EXPECTED_VALUE_PCT', 0.001))
+# Paper mode must remain useful for learning without turning a small price move
+# into a near-liquidation event. Live mode remains separately gated by the
+# explicit acknowledgement and exchange/account checks.
+PAPER_MAX_LEVERAGE = 5
+EFFECTIVE_MAX_LEVERAGE = PAPER_MAX_LEVERAGE if PAPER_TRADING else MAX_LEVERAGE
 
 # Binance accepts an initial leverage request from 1x to 125x. The actual cap
 # for a contract comes from the signed leverage-bracket endpoint and can change
@@ -402,6 +453,63 @@ def to_binance_usdm_symbol(symbol):
     if not separator or not base or not quote:
         return normalized
     return f"{base}/{quote}:{quote}"
+
+
+# A few legacy project symbols no longer use the same Binance Futures base
+# asset.  Only include 1:1 aliases here.  Contracts such as 1000PEPE,
+# 1000SHIB, and 1000BONK require quantity/price scaling and must not be
+# silently substituted until that conversion is implemented end-to-end.
+FUTURES_SYMBOL_ALIASES = {
+    "RNDR/USDT": ("RENDER/USDT",),
+}
+
+
+def resolve_exchange_symbol(exchange, symbol):
+    """Resolve a project symbol against the loaded CCXT market catalogue.
+
+    Returns ``None`` when a Futures contract is unavailable so callers can
+    fail closed without repeatedly raising ``BadSymbol`` from CCXT.
+    """
+    raw_symbol = str(symbol or "").strip().upper()
+    if not raw_symbol:
+        return None
+    options = getattr(exchange, "options", {})
+    default_type = str(options.get("defaultType", "")).lower() if isinstance(options, dict) else ""
+    markets = getattr(exchange, "markets", None)
+    has_usdm_market = isinstance(markets, dict) and any(
+        isinstance(market_symbol, str) and ":USDT" in market_symbol
+        for market_symbol in markets
+    )
+    is_futures = default_type in {"future", "futures", "swap"} or has_usdm_market
+    if is_futures:
+        candidates = [to_binance_usdm_symbol(raw_symbol)]
+        candidates.extend(
+            to_binance_usdm_symbol(alias)
+            for alias in FUTURES_SYMBOL_ALIASES.get(raw_symbol, ())
+        )
+    else:
+        candidates = [raw_symbol, *FUTURES_SYMBOL_ALIASES.get(raw_symbol, ())]
+    if not isinstance(markets, dict) or not markets:
+        return candidates[0]
+    for candidate in candidates:
+        market = markets.get(candidate)
+        if isinstance(market, dict) and market.get("active", True) is not False:
+            return candidate
+    return None
+
+
+def get_supported_symbols(exchange, symbols=None):
+    """Return configured symbols that are present and active on this exchange.
+
+    If CCXT has not loaded a market catalogue yet, retain the configured list
+    and let the individual data call fail closed.  This avoids turning a
+    temporary public API/catalogue outage into an empty strategy universe.
+    """
+    configured = list(SYMBOLS if symbols is None else symbols)
+    markets = getattr(exchange, 'markets', None)
+    if not isinstance(markets, dict) or not markets:
+        return configured
+    return [symbol for symbol in configured if resolve_exchange_symbol(exchange, symbol)]
 
 
 def _project_symbol(symbol):

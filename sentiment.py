@@ -162,6 +162,17 @@ def get_multi_source_market_data():
     return "\n\n".join(parts)
 
 
+def _is_hard_sentiment_veto(score, status):
+    """Keep a hard veto for crisis signals, not ordinary extreme fear alone."""
+    try:
+        score = int(score)
+    except (TypeError, ValueError, OverflowError):
+        score = 50
+    status_text = str(status or '').lower()
+    crisis_terms = ('hack', 'crash', 'liquidation', 'exploit', 'bankruptcy')
+    return score <= 10 or any(term in status_text for term in crisis_terms)
+
+
 def _fallback_fear_and_greed():
     global _last_sentiment_score, _last_sentiment_status, _last_sentiment_time
     try:
@@ -173,10 +184,12 @@ def _fallback_fear_and_greed():
             _last_sentiment_score = value
             _last_sentiment_status = f"{classification} (Alternative.me)"
             _last_sentiment_time = time.time()
-            return value, _last_sentiment_status, value < 20
+            return value, _last_sentiment_status, _is_hard_sentiment_veto(
+                value, _last_sentiment_status
+            )
     except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
         logging.warning("Fear & Greed fallback unavailable: %s", exc)
-    is_fud = any(term in _last_sentiment_status for term in ("Extreme Fear", "Hack", "Crash"))
+    is_fud = _is_hard_sentiment_veto(_last_sentiment_score, _last_sentiment_status)
     return _last_sentiment_score, _last_sentiment_status, is_fud
 
 
@@ -191,7 +204,7 @@ def _get_fear_and_greed_index_locked():
     global _last_sentiment_score, _last_sentiment_status, _last_sentiment_time, _global_cooldown_until
     now = time.time()
     if _last_sentiment_time and now - _last_sentiment_time < SENTIMENT_CACHE_TTL:
-        is_fud = any(term in _last_sentiment_status for term in ("Extreme Fear", "Hack", "Crash"))
+        is_fud = _is_hard_sentiment_veto(_last_sentiment_score, _last_sentiment_status)
         return _last_sentiment_score, _last_sentiment_status, is_fud
 
     if not EXTERNAL_AI_ENABLED:
